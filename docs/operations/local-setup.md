@@ -1,35 +1,41 @@
 # Local setup: from an empty machine to a backtest
 
-Everything runs in Docker, including Postgres, so nothing is installed on the host beyond Docker itself. This walks the whole pipeline in order: ingestion → dbt → train → SHAP → narrow retrain → model backtest → decisions → paper-trading backtest.
+Everything runs in Docker against **Amazon Athena (Engine v3) + S3 + AWS Glue + Apache Iceberg (`dbt-athena`)** — there is no local Postgres container to run. This walks the whole pipeline in order: ingestion → dbt → train → SHAP → narrow retrain → model backtest → decisions → paper-trading backtest.
 
 Related: [`training-container.md`](training-container.md) (image and compose internals), [`../modeling/pipeline-runbook.md`](../modeling/pipeline-runbook.md) (what each modelling step means), [`../paper/paper-trading.md`](../paper/paper-trading.md).
 
 ## 0. Prerequisites
 
 - Docker Desktop with **8 GB or more** of memory. The first Yahoo load pulls 503 symbols × 26 years and OOMs below that.
+- AWS CLI credentials configured in `~/.aws` (mounted read-only into the container as `/home/aurum/.aws:ro`) with access to the S3 lake bucket, Glue databases, and Athena workgroup.
 - A repo-root `.env`:
 
 ```bash
 SEC_USER_AGENT="Your Name you@example.com"   # EDGAR returns 403 without it
-HOST=localhost
-PORT=5432
-AURUM_USERNAME=...
-AURUM_PASSWORD=...
+AWS_REGION=us-east-1
+AWS_PROFILE=aurum                            # optional; selects profile from ~/.aws
+AURUM_LAKE_BUCKET=aurum-lake-<account_id>
+AURUM_ATHENA_WORKGROUP=aurum-pipeline
+AURUM_ATHENA_STAGING_DIR=s3://aurum-lake-<account_id>/athena-results/pipeline/
+AURUM_GLUE_CATALOG=awsdatacatalog
+AURUM_ATHENA_DB_LANDING=aurum_landing
+AURUM_ATHENA_DB_BRONZE=aurum_bronze
+AURUM_ATHENA_DB_SILVER=aurum_silver
+AURUM_ATHENA_DB_GOLD=aurum_gold
 ALPACA_API_KEY=...                           # step 8 only (paper account)
 ALPACA_SECRET_KEY=...
 ```
 
-Compose overrides `HOST` to `host.docker.internal`, so `.env` keeps `localhost` for host-side tools.
+`docker-compose.modeling.yml` mounts `~/.aws:/home/aurum/.aws:ro` and forwards `AWS_REGION` and `AWS_PROFILE` alongside `.env`.
 
-## 1. Postgres
+## 1. Verify AWS & Athena access
 
 ```bash
-docker run -d --name aurum-pg -p 5432:5432 \
-  -e POSTGRES_USER=$(grep ^AURUM_USERNAME .env | cut -d= -f2) \
-  -e POSTGRES_PASSWORD=$(grep ^AURUM_PASSWORD .env | cut -d= -f2) \
-  -e POSTGRES_DB=aurum \
-  -v aurum-pgdata:/var/lib/postgresql/data postgres:16
+aws sts get-caller-identity
+aws athena get-work-group --work-group aurum-pipeline
 ```
+
+The S3 data lake bucket (`aurum-lake-<account_id>`), four Glue databases (`aurum_landing`, `aurum_bronze`, `aurum_silver`, `aurum_gold`), and Athena Engine v3 workgroups are provisioned by `infra/terraform/athena.tf` (see [`infra-as-code.md`](infra-as-code.md)).
 
 ## 2. Build the image and set up the shell
 
@@ -38,7 +44,7 @@ export AURUM_GIT_SHA=$(git rev-parse HEAD)   # the image has no .git; this stamp
 # creating alias A to avoid rewriting common part of the command
 A='docker compose -f docker-compose.modeling.yml run --rm trainer'
 docker compose -f docker-compose.modeling.yml build trainer
-A dbt debug                                  # smoke test: reaches Postgres
+A dbt debug                                  # smoke test: reaches Athena, Glue, and S3
 ```
 
 Keep the `export` and `alias` in the shell you use for the remaining steps. The first argument after `A` picks the workload: `ingest`, `dbt`, `model` or `infer`.
@@ -112,8 +118,9 @@ RUN uv sync --locked --group dbt --group modeling --group paper --group backtest
 EOF
 
 P() {
-  docker run --rm --env-file .env -e HOST=host.docker.internal \
-    --add-host host.docker.internal:host-gateway \
+  docker run --rm --env-file .env \
+    -e AWS_REGION="${AWS_REGION:-us-east-1}" -e AWS_PROFILE="${AWS_PROFILE:-}" \
+    -v "$HOME/.aws:/home/aurum/.aws:ro" \
     -v "$PWD/models:/app/models" -v "$PWD/data:/app/data" -v "$PWD/results:/app/results" \
     aurum:paper "$@"
 }
@@ -128,16 +135,10 @@ P python -m src.paper.cli crosscheck --start 2024-01-01 --end 2026-10-01 --model
 - Lumibot runs in a child process (`uv run --with lumibot --with "mcp<2"`) because it needs `mcp<2`. It downloads at run time and the container's cache is throwaway. If it fails, use `--engines sim,vectorbt,backtrader`.
 - Output lands in `results/`.
 
-## Daily refresh and reset
+## Daily refresh
 
 ```bash
 A ingest -c src/ingestion/configs/yahoo/ohlcv_1d.yaml -f False && A dbt build
-```
-
-Wipe the database and start over:
-
-```bash
-docker rm -f aurum-pg && docker volume rm aurum-pgdata
 ```
 
 ## Troubleshooting
@@ -145,7 +146,9 @@ docker rm -f aurum-pg && docker volume rm aurum-pgdata
 | Symptom | Cause / fix |
 |---|---|
 | Ingest exits 137 | Docker out of memory. Raise Docker Desktop memory or lower `batch_size` in the feed YAML. |
-| `connection refused` to Postgres | `aurum-pg` not running, or `PORT` in `.env` is not 5432. |
+| `Unable to locate credentials` / `NoCredentialsError` | `~/.aws` not mounted or `AWS_PROFILE` missing/expired. Check `aws sts get-caller-identity` on the host and verify `AWS_PROFILE` in `.env` or shell. |
+| `AccessDeniedException` on Athena/Glue/S3 | IAM identity lacks permissions for `aurum-pipeline`, one of the four `aurum_*` Glue databases, or `aurum-lake-<account_id>`. |
+| `BYTES_SCANNED_LIMIT_EXCEEDED` | Query exceeded the Athena workgroup cutoff (`aurum-pipeline` is 20 GB). Check query filters or workgroup settings. |
 | EDGAR 403 | `SEC_USER_AGENT` unset or not a real name and email. |
 | Model dir named `…-unknown` | `AURUM_GIT_SHA` not exported in this shell. |
 | `No run 'latest-narrow' under models` | Default `--version` is a symlink absent locally. Pass `--version $NV` to `infer` and `paper` commands. |

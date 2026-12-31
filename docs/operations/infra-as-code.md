@@ -1,9 +1,9 @@
 # AURUM — Infrastructure as Code (Terraform)
 
-**Version:** 2.0
-**Updated:** 2026-10-25
-**Status:** Built and deployed. Rewritten from the 2026-07-12 design, which planned Snowflake, Kafka and
-Postgres modules that were never built (kept short in §8).
+**Version:** 3.0
+**Updated:** 2026-12-31
+**Status:** Built and deployed on **Amazon Athena + S3 + AWS Glue + Apache Iceberg (`dbt-athena`)**;
+legacy RDS PostgreSQL is gated behind `var.rds_enabled = false`.
 **Related:** [`../infra/aws-deployment-plan.md`](../infra/aws-deployment-plan.md) (what runs and why) ·
 [`cicd.md`](cicd.md) (how it ships) · [`../security/risks.md`](../security/risks.md)
 
@@ -25,9 +25,9 @@ State lives in S3 bucket `aurum-tfstate-851459781998` (versioned, encrypted) wit
 (`use_lockfile`, Terraform >= 1.10) — no DynamoDB table. The provider is `hashicorp/aws ~> 6.0`, and every
 resource gets default tags `Project=aurum`, `ManagedBy=terraform`.
 
-Not managed by Terraform: the state bucket itself (created by `scripts/deploy.sh bootstrap`), the **MCP
-read-only Postgres role** (the AWS provider has no Postgres-role resource and CI cannot reach RDS; see
-[`cicd.md`](cicd.md) §3), and table DDL, which belongs to ingestion and dbt.
+Not managed by Terraform: the state bucket itself (created by `scripts/deploy.sh bootstrap`), table DDL
+(managed by ingestion and `dbt-athena`), and — only if `var.rds_enabled = true` — the legacy MCP read-only
+Postgres role (see [`cicd.md`](cicd.md) §3).
 
 ## 2. File map (`infra/terraform/`)
 
@@ -35,28 +35,40 @@ read-only Postgres role** (the AWS provider has no Postgres-role resource and CI
 |---|---|
 | `versions.tf` | Terraform and provider pins, S3 backend, default tags |
 | `variables.tf` | Every input and default (see §4) |
-| `main.tf` | Default VPC and subnets, security groups, ECR repo + lifecycle policy, EFS + access points, S3 artifacts bucket, ECS cluster, CloudWatch log group, SSM parameters, SNS topic + email subscription, budget |
-| `rds.tf` | Postgres 17 instance, subnet group, parameter group |
-| `tasks.tf` | IAM roles and the four ECS task definitions (`aurum-ingest-market`, `aurum-ingest-edgar`, `aurum-dbt`, `aurum-train`) |
+| `main.tf` | Default VPC and subnets, security groups, ECR repo + lifecycle policy, EFS + access points, S3 artifacts bucket, ECS cluster, CloudWatch log group, SSM parameters, SNS topic + email subscription, budget, task IAM role |
+| `athena.tf` | S3 data lake bucket (`aurum-lake-<account_id>`), 4 Glue databases (`aurum_{landing,bronze,silver,gold}`), 2 Athena Engine v3 workgroups (`aurum-pipeline`, `aurum-mcp-readonly`) |
+| `rds.tf` | Legacy Postgres 17 instance, subnet group, parameter group (gated behind `var.rds_enabled = false`) |
+| `tasks.tf` | The four ECS task definitions (`aurum-ingest-market`, `aurum-ingest-edgar`, `aurum-dbt`, `aurum-train`) with shared Athena/Glue/S3 env vars |
 | `sfn.tf` | The three Step Functions state machines, their IAM role, and the three EventBridge Scheduler schedules |
-| `mcp_host.tf`, `mcp_host.tftpl` | The optional MCP host: `t3.micro` EC2, instance profile, security group, systemd unit (`mcp_enabled`) |
-| `outputs.tf` | Endpoints and ready-made commands, including `mcp_port_forward_command` |
+| `mcp_host.tf`, `mcp_host.tftpl` | The optional MCP host: `t3.micro` EC2, read-only Athena/Glue/S3 IAM profile, security group, systemd unit (`mcp_enabled`) |
+| `outputs.tf` | Bucket/workgroup/Glue outputs, endpoints, and ready-made commands, including `mcp_port_forward_command` |
 | `terraform.tfvars.example` | Template for the gitignored `terraform.tfvars` (local deploys only) |
 | `bootstrap/` | `github_oidc.tf`, `variables.tf`, `outputs.tf`, `versions.tf` |
 
 ## 3. Resources
 
 - **Network.** The default VPC, one subnet per AZ, no NAT: tasks take a public IP. Two security groups —
-  `tasks` (no ingress) and `data` (5432 from the tasks and the MCP host, 2049 from the tasks, plus a rule from
-  `db_ingress_cidrs`).
-- **RDS.** Postgres 17, `db.m7g.large`, 100 GB gp3, encrypted, single-AZ, 7-day backups, publicly accessible by
-  default, deletion protection tied to `allow_destroy`. A parameter group sets `work_mem`,
-  `maintenance_work_mem`, `random_page_cost`. The non-burstable class is deliberate: a `t4g.micro` ran out of CPU
-  credits during the first backfill.
+  `tasks` (no ingress) and `data` (2049 for EFS from the tasks). Port-5432 ingress rules (from tasks/MCP host
+  and `db_ingress_cidrs`) exist only when `var.rds_enabled = true`.
+- **Data lake (`athena.tf`).**
+  - **S3 bucket `aurum-lake-<account_id>`**: public access blocked, SSE-S3 (`AES256`), lifecycle rules expiring
+    `athena-results/` after 7 days (`lake_athena_results_retention_days`), `athena-unload/` after 1 day, and
+    aborting incomplete multipart uploads after 7 days.
+  - **4 Glue Data Catalog databases**: `aurum_landing` (raw external Snappy Parquet), `aurum_bronze`,
+    `aurum_silver`, `aurum_gold` (Apache Iceberg managed by `dbt-athena`).
+  - **2 Athena Engine v3 workgroups** (`enforce_workgroup_configuration = true`): `aurum-pipeline` (20 GB
+    per-query cutoff, outputs to `athena-results/pipeline/`) and `aurum-mcp-readonly` (1 GB per-query cutoff,
+    outputs to `athena-results/mcp/`).
+- **RDS (legacy, `rds.tf`).** Postgres 17, gated behind `var.rds_enabled = false` and **not provisioned by
+  default**. Kept for rollback only (`db.m7g.large`, 100 GB gp3, encrypted, single-AZ, 7-day backups).
 - **ECR.** One repo, `aurum`, `IMMUTABLE`, scan on push. Lifecycle keeps the last 3 `mcp-` images and the last 3
   of everything else.
-- **ECS.** Cluster `aurum` (Fargate), four task definitions that share one image and mount EFS at `/app/models`
-  and `/app/data`. Logs go to `/ecs/aurum` (7-day retention).
+- **ECS.** Cluster `aurum` (Fargate), four task definitions that share one image, mount EFS at `/app/models`
+  and `/app/data`, and receive shared Athena env vars (`AWS_REGION`, `AURUM_LAKE_BUCKET`,
+  `AURUM_ATHENA_WORKGROUP`, `AURUM_ATHENA_STAGING_DIR`, `AURUM_GLUE_CATALOG`,
+  `AURUM_ATHENA_DB_{LANDING,BRONZE,SILVER,GOLD}`). Logs go to `/ecs/aurum` (7-day retention).
+  The `aurum-ecs-task` role grants Athena (`aurum-pipeline`), Glue CRUD on the four `aurum_*` databases, and
+  S3 read/write on the data lake bucket, plus EFS mount/write, `sns:Publish`, and `s3:PutObject` on artifacts.
 
   | Task | vCPU / memory | Command |
   |---|---|---|
@@ -71,14 +83,17 @@ read-only Postgres role** (the AWS provider has no Postgres-role resource and CI
   [`../infra/aws-deployment-plan.md`](../infra/aws-deployment-plan.md).
 - **EFS.** Encrypted, IA after 7 days, access points `/aurum/models` and `/aurum/data` (uid/gid 1000), a mount
   target per AZ.
-- **S3.** `aurum-artifacts-<account>`: private, AES256, 365-day expiry. The task role can only `PutObject`
-  (the `export` step); the MCP host can read `runs/*`.
-- **Secrets.** SSM parameters `db_username`, `db_password`, `sec_user_agent`, and with the MCP host
-  `mcp_username`, `mcp_password`.
+- **S3 artifacts.** `aurum-artifacts-<account>`: private, AES256, 365-day expiry. The task role can only
+  `PutObject` (the `export` step); the MCP host can read `runs/*`.
+- **Secrets.** SSM parameter `sec_user_agent`. DB credentials (`db_username`, `db_password`, `mcp_username`,
+  `mcp_password`) are created only when `var.rds_enabled = true`.
 - **Alerts and cost.** SNS topic `aurum-alerts` with an email subscription (confirm the first email), and a
-  monthly budget (`monthly_budget_usd`, default 150). There are no CloudWatch alarms.
+  monthly budget (`monthly_budget_usd`, default `25`). There are no CloudWatch alarms.
 - **MCP host.** `t3.micro` on AL2023, runs the slim `mcp-<sha>` image under systemd on loopback `:8000`, no
-  ingress, reached by SSM port-forward. Read-only Postgres role, schemas `gold,silver`.
+  ingress, reached by SSM port-forward (`AWS_PROFILE=aurum scripts/mcp-tunnel.sh` → `http://127.0.0.1:8000/mcp`).
+  IAM role `aurum-mcp` grants read-only Athena (`aurum-mcp-readonly`), Glue read-only on `aurum_gold` and
+  `aurum_silver` only, S3 read-only on `warehouse/aurum_{gold,silver}/*` + read/write on
+  `athena-results/mcp/*`, and S3 read on `artifacts/runs/*`. Passes `AURUM_MCP_SCHEMAS=aurum_gold,aurum_silver`.
 - **Bootstrap root.** OIDC provider for GitHub, role `aurum-github-actions` with `AdministratorAccess`. The trust
   policy allows exactly three subjects: `ref:refs/heads/main`, `environment:apply`, `environment:destroy`.
 
@@ -87,15 +102,16 @@ read-only Postgres role** (the AWS provider has no Postgres-role resource and CI
 | Variable | Default | Note |
 |---|---|---|
 | `image_tag`, `mcp_image_tag` | none | No default on purpose: the repo is immutable, so a floating tag never exists. `deploy.sh` sets both from the commit SHA |
-| `db_instance_class` | `db.m7g.large` | single largest cost line; the default is what a recreate falls back to |
-| `db_publicly_accessible` | `true` | with `db_ingress_cidrs` default `["0.0.0.0/0"]`; see the security review |
-| `db_allocated_storage` / `db_max_allocated_storage` | 100 / 100 | |
-| `monthly_budget_usd` | 150 | |
-| `artifact_retention_days` | 365 | |
+| `rds_enabled` | `false` | Gates `rds.tf`, DB SSM parameters, and port-5432 SG rules; set `true` only for legacy Postgres rollback |
+| `monthly_budget_usd` | `25` | Matches the Athena + Iceberg stack (~$13–$16/mo steady state); raise (e.g. `150`) if `rds_enabled = true` |
+| `lake_athena_results_retention_days` | `7` | Lifecycle expiry for `athena-results/` in `aurum-lake-<account_id>` |
+| `artifact_retention_days` | `365` | |
 | `mcp_enabled` | `true` | `false` removes the EC2 host |
-| `allow_destroy` | `false` | `true` drops RDS deletion protection and enables force-delete on ECR and the artifacts bucket |
-| `final_snapshot_identifier` | empty | empty means destroying RDS loses the data |
-| `alert_email`, `db_password`, `sec_user_agent`, `mcp_password` | secrets / no default | passed as `TF_VAR_*`, never `-var` |
+| `mcp_schemas` | `aurum_gold,aurum_silver` | Databases exposed to MCP catalog tools (enforced at IAM level on `aurum-mcp`) |
+| `allow_destroy` | `false` | `true` drops RDS deletion protection (when enabled) and enables force-delete on ECR, S3 buckets, and Athena workgroups |
+| `final_snapshot_identifier` | empty | empty means destroying RDS (when enabled) loses the data |
+| `db_instance_class`, `db_publicly_accessible`, `db_ingress_cidrs`, `db_allocated_storage`, `db_max_allocated_storage` | `db.m7g.large` / `true` / `["0.0.0.0/0"]` / `100` / `100` | Legacy RDS settings; unused unless `rds_enabled = true` |
+| `alert_email`, `sec_user_agent` (and legacy `db_password`, `mcp_password`) | secrets / no default | passed as `TF_VAR_*`, never `-var` |
 
 ## 5. Workflow
 
@@ -126,11 +142,15 @@ framework respects, so EDGAR runs on ECS on a schedule like everything else.
 
 ## 7. Cost and security notes
 
-- RDS (`db.m7g.large`) is the biggest line, roughly $118 a month; the budget guardrail defaults to $150.
-- `db_ingress_cidrs = ["0.0.0.0/0"]` on a publicly accessible RDS is a convenience default for a single
-  operator. Narrow it to your own addresses; see [`../security/risks.md`](../security/risks.md).
+- Migrating from RDS (`db.m7g.large`, ~$118/mo) to Athena + S3 + Glue + Iceberg cut steady-state spend to
+  **~$13–$16/mo** (the `t3.micro` MCP host is the largest line at ~$9/mo); `monthly_budget_usd` defaults to
+  `25`.
+- With `rds_enabled = false`, no RDS instance or port-5432 ingress rule is provisioned. (The `0.0.0.0/0`
+  convenience default on `db_ingress_cidrs` applies only if `rds_enabled = true`; see
+  [`../security/risks.md`](../security/risks.md).)
 - The MCP HTTP transport has no authentication of its own. Its only protection is network: loopback bind, no
-  security-group ingress, SSM access gated by IAM.
+  security-group ingress, SSM access gated by IAM — and its IAM role is strictly read-only on `aurum_gold` and
+  `aurum_silver` with a 1 GB Athena scan cutoff.
 
 ## 8. Not built: the original plan
 

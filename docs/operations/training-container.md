@@ -31,10 +31,10 @@ Files:
 
 | File | Purpose |
 |------|---------|
-| `docker/aurum.Dockerfile` | `python:3.12-slim` + uv + the `modeling` **and** `dbt` groups, non-root |
+| `docker/aurum.Dockerfile` | `python:3.12-slim` + uv + the `modeling` **and** `dbt` (`dbt-athena`) groups, non-root |
 | `docker/entrypoint.sh` | dispatches on the first argument: `ingest`, `dbt`, `model`, `infer` |
-| `docker/dbt/profiles.yml` | env-var-templated dbt profile, used **only** inside the container |
-| `docker-compose.modeling.yml` | the `trainer` service: env, host networking, bind mounts |
+| `docker/dbt/profiles.yml` | env-var-templated Athena dbt profile, used **only** inside the container |
+| `docker-compose.modeling.yml` | the `trainer` service: `.env`, `AWS_REGION`/`AWS_PROFILE`, `~/.aws` mount, artifact bind mounts |
 | `.dockerignore` | keeps the build context to source + lockfile |
 
 ## 2. Running it
@@ -53,7 +53,7 @@ CLI unchanged, so the container takes the same arguments the host CLIs do:
 docker compose -f docker-compose.modeling.yml run --rm trainer model  train    -c <cfg>
 docker compose -f docker-compose.modeling.yml run --rm trainer model  backtest -c <cfg> --version latest
 docker compose -f docker-compose.modeling.yml run --rm trainer ingest -c src/ingestion/configs/yahoo/ohlcv_1d.yaml -f False
-docker compose -f docker-compose.modeling.yml run --rm trainer dbt    build --select bronze
+docker compose -f docker-compose.modeling.yml run --rm trainer dbt    build --select aurum_bronze
 docker compose -f docker-compose.modeling.yml run --rm trainer dbt    debug
 docker compose -f docker-compose.modeling.yml run --rm trainer infer  decide
 ```
@@ -74,25 +74,25 @@ The full 11-step pipeline, including the dbt steps that run on the host, is in
 
 ## 3. Five decisions worth knowing
 
-### Postgres stays on the host
+### The warehouse is serverless (Amazon Athena + Iceberg)
 
-The container reaches the host's database at `host.docker.internal`; compose overrides the
-`HOST` variable from `.env` to that name and adds `host.docker.internal:host-gateway` so it
-resolves on Linux as well as Docker Desktop.
-
-There is no `postgres` service in the compose file on purpose. The training panel is ~2.9M
-rows built by the whole dbt medallion; standing up a database inside compose would mean
-loading all of it in before a single model could train. For a local-first project, reaching
-the host is the honest simplification.
+The container connects directly to **Amazon Athena (Engine v3), AWS Glue, and S3** — there is no
+local database service or `host.docker.internal` Postgres networking. `docker-compose.modeling.yml`
+mounts `~/.aws:/home/aurum/.aws:ro` and passes `AWS_REGION` and `AWS_PROFILE` so local runs
+authenticate with your AWS CLI credentials (on ECS Fargate, the `aurum-ecs-task` IAM role supplies
+credentials automatically).
 
 Nothing in `src/modeling/configs/*.yaml` changes for the container — the configs reference
-env var *names* (`host: HOST`), and only the value differs.
+env var *names* (`region_env: AWS_REGION`, `workgroup_env: AURUM_ATHENA_WORKGROUP`,
+`staging_dir_env: AURUM_ATHENA_STAGING_DIR`, `lake_bucket_env: AURUM_LAKE_BUCKET`,
+`catalog_env: AURUM_GLUE_CATALOG`).
 
-### Credentials come from `.env`, never the image
+### Configuration comes from `.env` and `~/.aws`, never the image
 
-`env_file: .env` passes `HOST`, `PORT`, `AURUM_USERNAME`, `AURUM_PASSWORD` in as environment
-variables at run time. `.env` is in `.dockerignore`, so it is not in the build context and
-cannot end up in a layer.
+`env_file: .env` passes `AWS_REGION`, `AURUM_LAKE_BUCKET`, `AURUM_ATHENA_WORKGROUP`,
+`AURUM_ATHENA_STAGING_DIR`, `AURUM_GLUE_CATALOG`, `AURUM_ATHENA_DB_{LANDING,BRONZE,SILVER,GOLD}`,
+and `SEC_USER_AGENT` in as environment variables at run time. `.env` is in `.dockerignore`, so it is
+not in the build context and cannot end up in a layer.
 
 ### The commit has to be passed in
 
@@ -115,35 +115,31 @@ Unset, it falls back to `git rev-parse` (which is how host runs resolve it) and 
 
 The Dockerfile runs `uv sync` **twice**. The first is the ~400 MB ML stack under
 `--no-build`, mirroring CI: every modelling dependency ships a wheel, and that layer only
-rebuilds when `uv.lock` moves. The second adds the `dbt` group **without** `--no-build`,
-because `dbt-core` pulls `dbt-core-experimental-parser`, which publishes an sdist and no
-wheel.
+rebuilds when `uv.lock` moves. The second adds the `dbt` group (`dbt-athena`) **without**
+`--no-build`, because `dbt-core` pulls `dbt-core-experimental-parser`, which publishes an sdist
+and no wheel.
 
-That is the same constraint that keeps `dbt-postgres` out of `[project].dependencies` in the
+That is the same constraint that keeps `dbt-athena` out of `[project].dependencies` in the
 first place (see the comment in `pyproject.toml`). CI's install path is unchanged and still
 runs `--no-build`; only the image relaxes it, and only for that one group.
 
 `dbt_packages/` is gitignored, so it is not in the build context either — the image runs
-`dbt deps` at build time to vendor dbt_utils, dbt_expectations and dbt_date. A container
-therefore needs no network access to run `dbt build`.
+`dbt deps` at build time to vendor dbt_utils, dbt_expectations and dbt_date.
 
 ### The container's dbt profile is not the host's
 
-`docker/dbt/profiles.yml` is templated on the same env vars everything else reads
-(`HOST`, `PORT`, `AURUM_USERNAME`, `AURUM_PASSWORD`), and `DBT_PROFILES_DIR` points at it.
+`docker/dbt/profiles.yml` targets Amazon Athena (`type: athena`,
+`s3_data_naming: schema_table_unique`, `work_group: aurum-pipeline`, `threads: 4`), templating
+`AURUM_ATHENA_STAGING_DIR`, `AURUM_LAKE_BUCKET`, `AWS_REGION`, `AURUM_GLUE_CATALOG`, and
+`AURUM_ATHENA_DB_BRONZE`, and `DBT_PROFILES_DIR` points at it.
 
 It deliberately lives under `docker/` rather than inside `src/transformation/aurum_dwh/`.
 dbt checks the working directory before `~/.dbt`, so a committed `profiles.yml` in the
 project directory would silently hijack **every host run** — `uv run --group dbt dbt debug`
 on your machine must keep resolving `~/.dbt/profiles.yml`, and it does.
 
-It also sets `threads: 4`, matching the host profile. This was `2`, sized for the 1 GB
-`db.t4g.micro` the deployment originally targeted, where four concurrent
-window-function-heavy models exhausted the instance. RDS is `db.m7g.large` now — 2 vCPU,
-8 GB, non-burstable — and two threads left it idle for most of the build
-([aws-deployment-plan.md](../infra/aws-deployment-plan.md) §5). Raise it only alongside
-the instance class: threads beyond the database's vCPU count add contention, not
-throughput.
+Because Athena is serverless and executes queries remotely (each container is a thin client),
+`threads: 4` controls concurrent query submissions rather than local database memory pressure.
 
 ### Artifacts live on the host
 
@@ -197,8 +193,9 @@ AURUM_GIT_SHA=$(git rev-parse HEAD) \
 
 | Symptom | Cause / fix |
 |---------|-------------|
-| `could not translate host name "host.docker.internal"` | Older Docker on Linux. The `extra_hosts` mapping handles it; if the daemon is too old to support `host-gateway`, use `network_mode: host` and set `HOST: localhost`. |
-| `connection refused` on port 5432 | Host Postgres is bound to loopback only. Set `listen_addresses = '*'` in `postgresql.conf` and allow the Docker bridge subnet (typically `172.17.0.0/16`) in `pg_hba.conf`. |
+| `Unable to locate credentials` / `NoCredentialsError` | `~/.aws` is not mounted or `AWS_PROFILE` is unset/expired. Verify `docker-compose.modeling.yml` mounts `~/.aws:/home/aurum/.aws:ro` and check `aws sts get-caller-identity` on the host. |
+| `AccessDeniedException` on Athena, Glue, or S3 | The active AWS profile or ECS task role lacks permission on `aurum-pipeline`, one of the four `aurum_*` Glue databases, or `aurum-lake-<account_id>`. |
+| `BYTES_SCANNED_LIMIT_EXCEEDED` | Query exceeded the Athena workgroup scan cutoff (`aurum-pipeline` is 20 GB). |
 | `libgomp.so.1: cannot open shared object file` | The image is missing `libgomp1`, which LightGBM's wheel links against. It is installed in the Dockerfile — this means the layer was skipped, so rebuild without cache. |
 | `The lockfile is not up-to-date` during build | `pyproject.toml` changed without `uv lock`. Run `uv lock` on the host and rebuild; CI fails on the same drift. |
 | Artifacts missing from `models/` after a run | Started with `docker run` instead of compose, so the bind mounts were absent. |
@@ -209,13 +206,13 @@ AURUM_GIT_SHA=$(git rev-parse HEAD) \
 
 ## 7. Verified run
 
-`20260906-9a3117a` under `models/` was trained entirely in the container against the host's
-Postgres: 2,896,633 rows loaded, 15 refits, mean validation IC 0.0325, ~9.5 minutes with a
-warm Parquet cache and a peak of ~8.5 GB. The artifacts are owned by the host user, and the
-version id carries the real commit because `AURUM_GIT_SHA` was passed in.
+*(Historical baseline)* `20260906-9a3117a` under `models/` was trained entirely in the container
+against the legacy Postgres backend: 2,896,633 rows loaded, 15 refits, mean validation IC 0.0325,
+~9.5 minutes with a warm Parquet cache and a peak of ~8.5 GB. The Athena + Iceberg pipeline
+(`src/modeling/data/loader.py` via `UNLOAD` to Snappy Parquet) caches into the same
+`data/training/<table>_<max_date>.parquet` layout, so container training runs identically.
 
 ## 8. Not included
 
-No image publishing (no GHCR push job), no Airflow DAG, no serving container, no Terraform
-wiring. `terraform.yml` is path-filtered on `infra/terraform/**`, which does not exist yet —
-that is deliberate ([infra-as-code.md](infra-as-code.md) §5) and this image does not change it.
+No Airflow DAG and no MLflow. Infrastructure and CI/CD live under `infra/terraform/` and
+`.github/workflows/terraform.yml` — see [infra-as-code.md](infra-as-code.md) and [cicd.md](cicd.md).

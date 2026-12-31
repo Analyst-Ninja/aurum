@@ -1,17 +1,33 @@
 # AURUM — Amazon Athena + Apache Iceberg Migration Roadmap
 
-**Status:** Planned (Implementation Contract Frozen)  
-**Target Stack:** Amazon Athena (Engine v3 / Trino) + Amazon S3 + AWS Glue Data Catalog + Apache Iceberg + `dbt-athena`  
+**Status:** Completed & Verified on AWS (Dec 2026 — PRs #107, #108, #109)  
+**Live Stack:** Amazon Athena (Engine v3 / Trino) + Amazon S3 + AWS Glue Data Catalog + Apache Iceberg + `dbt-athena>=1.9.0` (locked `1.11.3`)  
 **Goal:** End-to-end replacement of RDS Postgres (`db.m7g.large`, ~$118/mo) so RDS can be decommissioned (`rds_enabled = false`), eliminating disk-full and `work_mem` spill failures while preserving 100% medallion, ML, inference, and MCP parity.  
 **Related:** [`dwh-medallion.md`](dwh-medallion.md) · [`data-dictionary.md`](data-dictionary.md) · [`../infra/aws-deployment-plan.md`](../infra/aws-deployment-plan.md) · [`../mcp/mcp-server-design.md`](../mcp/mcp-server-design.md) · [`../operations/cicd.md`](../operations/cicd.md)
 
+> **Status: Completed & Verified on AWS (Dec 2026)**
+>
+> All four subsystems are merged, deployed, and verified end-to-end on AWS. Legacy RDS (`rds.tf`) is gated behind `var.rds_enabled = false` (not provisioned by default) and the monthly budget guardrail is lowered to `$25`.
+>
+> - **PR #107** (`3d612f5`) — Migrated ingestion (`AthenaDataSource`), dbt medallion (`dbt-athena` + Apache Iceberg), modeling/inference/MCP (`src/utils/athena.py`), Terraform (`athena.tf`, `var.rds_enabled = false`), Docker, and CI/CD.
+> - **PR #108** (`80b58fb`) — Replaced `coalesce(..., "")` with conditional `db_host` in `mcp_host.tf` so Terraform applies cleanly when `rds_enabled = false`.
+> - **PR #109** (`f044165`) — Clamped sliding-window `sqrt(avg(...))` inputs (`parkinson_vol_21d`, `downside_dev_21d`) in `int_technicals_daily.sql` with `greatest(..., 0e0)` against IEEE 754 subtraction drift in Trino.
+>
+> **Verified Live AWS Results:**
+> - `aurum_gold.mart_stock_screener`: **492 rows** in **5.7s**
+> - `aurum_gold.mart_training_set`: **2,882,284 rows** in **95.7s**
+> - `aurum_gold.mart_feature_summary`: **2,882,284 rows** in **19.4s**
+> - `dbt build` tests on `int_technicals_daily+`: **`PASS=45 WARN=2 ERROR=0`** (the 2 warnings are documented real-data outliers on `price_to_earnings` and `net_margin`)
+> - Modeling: **`20261231-c77acd9-narrow`** trained from Athena `UNLOAD` Parquet and exported to S3
+> - MCP: live on EC2 (`aurum-mcp-readonly`, 1 GB scan cutoff) serving `aurum_gold`/`aurum_silver` queries and `get_decisions` / `score_symbols`
+
 ---
 
-## 1. Executive Summary & Target Architecture
+## 1. Executive Summary & Live Architecture
 
-AURUM currently stores raw landing tables and the full bronze/silver/gold medallion inside a single Amazon RDS PostgreSQL 17 instance (`db.m7g.large`, 100 GB gp3). That instance accounts for roughly 90% of the monthly AWS bill and imposes hard single-node memory/disk ceilings (evidenced by the 2026-09-06 out-of-disk failure on `mart_training_set` during `work_mem` temp-file spills).
+AURUM previously stored raw landing tables and the full bronze/silver/gold medallion inside a single Amazon RDS PostgreSQL 17 instance (`db.m7g.large`, 100 GB gp3). That instance accounted for roughly 90% of the monthly AWS bill and imposed hard single-node memory/disk ceilings (evidenced by the 2026-09-06 out-of-disk failure on `mart_training_set` during `work_mem` temp-file spills).
 
-This roadmap replaces RDS end to end with a serverless lakehouse built on Amazon S3, AWS Glue Data Catalog, Apache Iceberg, and Amazon Athena Engine v3 (Trino), managed through `dbt-athena`. Local verification uses unit tests, `ruff`, `dbt parse`/compile, and `terraform validate` — **no live ingestion feeds or large data pulls are run locally**.
+This roadmap records the completed serverless lakehouse built on Amazon S3, AWS Glue Data Catalog, Apache Iceberg, and Amazon Athena Engine v3 (Trino), managed through `dbt-athena`. The sections below preserve the implementation contract and verification record.
 
 ### 1.1 Target Architecture
 
@@ -173,7 +189,7 @@ Every runtime and test dependency must therefore ship prebuilt wheels.
 | `[project].dependencies` | **Promote** from `modeling` | `"pyarrow>=25.0.0"` | Needed by `src/ingestion` Parquet writer and `src/modeling` `UNLOAD` reader; already locked with wheels |
 | `[project].dependencies` | **Keep** | `"sqlalchemy==2.0.52"` | Still used by `src/paper/ledger.py` (SQLite) and legacy `PostgresDataSource` |
 | `[project].dependencies` | **Keep temporarily** | `"psycopg2-binary>=2.9.12"` | Retained during cutover for `PostgresDataSource` and legacy tests; remove in a follow-up cleanup PR after RDS is deleted |
-| `[dependency-groups].dbt` | **Replace** `dbt-postgres>=1.11.0` | `"dbt-athena>=1.11.0"` | Official dbt Labs adapter (not legacy `dbt-athena-community`). Stays isolated in `dbt` group because `dbt-core` pulls sdist-only `dbt-core-experimental-parser` |
+| `[dependency-groups].dbt` | **Replace** `dbt-postgres>=1.11.0` | `"dbt-athena>=1.9.0"` (locked `1.11.3`) | Official dbt Labs adapter (not legacy `dbt-athena-community`). Stays isolated in `dbt` group because `dbt-core` pulls sdist-only `dbt-core-experimental-parser` |
 | `[dependency-groups].modeling` | **Remove** | `"boto3>=1.43.89"`, `"pyarrow>=25.0.0"` | Promoted to `[project].dependencies` |
 | `[dependency-groups].modeling` | **Remove** | `"asyncpg>=0.32.0"`, `"greenlet>=3.5.3"` | No longer needed once `src/inference/run.py` and `src/mcp/db.py` move to `boto3` Athena client |
 | `[dependency-groups].modeling` | **Keep** | `"aiobotocore[boto3]>=3.9.2"`, `"lightgbm>=4.7.0"`, `"matplotlib>=3.11.1"`, `"scikit-learn>=1.5"`, `"scipy>=1.18.1"` | `aiobotocore` still used by `src/inference/resolve.py` for concurrent S3 model fetches |
@@ -418,6 +434,7 @@ Postgres ignores NULL arguments in `greatest()`/`least()`; Trino returns NULL if
 | Expression / Model | Behavior Under Trino | Required Action |
 |---|---|---|
 | `true_range` (`int_technicals_daily.sql`) | Would become NULL on bar 1 when `lag(adj_close)` is NULL | Wrap both `lag` terms in `coalesce(..., adj_high - adj_low)` so bar 1 stays `adj_high - adj_low` |
+| `parkinson_vol_21d`, `downside_dev_21d` (`int_technicals_daily.sql`) | Sliding-window `avg(...)` subtraction can drift to `-1e-16` in IEEE 754 float64, causing `sqrt()` to return `NaN` | Clamp `avg(...)` with `greatest(..., 0e0)` before `sqrt()` (PR #109) |
 | `downside_dev_21d`, `avg_gain_14`, `avg_loss_14` (`int_technicals_daily.sql`) | Returns NULL on bar 1 so `avg()` skips the undefined return | Keep raw `greatest`/`least` — mathematically cleaner than synthesizing `0` |
 | `idio_vol_252d` (`int_technicals_daily.sql`) | Returns NULL when `market_corr_252d` is NULL (<200 bars) | Keep raw `greatest` — fixes Postgres returning `0` on insufficient history |
 | `roic` (`int_fundamental_ratios.sql`) | `greatest(NULL, 0e0)` becomes NULL, so `coalesce(..., 0.21e0)` activates | Write `coalesce(least(greatest(w.tax_expense_ttm / nullif(w.pretax_income_ttm, 0), 0e0), 0.60e0), 0.21e0)` — fixes a latent Postgres bug where the 21% fallback was unreachable |
