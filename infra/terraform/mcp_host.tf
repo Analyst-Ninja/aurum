@@ -264,7 +264,7 @@ resource "aws_instance" "mcp" {
     registry         = "${data.aws_caller_identity.current.account_id}.dkr.ecr.${data.aws_region.current.region}.amazonaws.com"
     image            = "${aws_ecr_repository.aurum.repository_url}:${var.mcp_image_tag}"
     rds_enabled      = var.rds_enabled
-    db_host          = coalesce(one(aws_db_instance.aurum[*].address), "")
+    db_host          = var.rds_enabled ? aws_db_instance.aurum[0].address : ""
     lake_bucket      = aws_s3_bucket.lake.bucket
     athena_workgroup = aws_athena_workgroup.mcp_readonly.name
     athena_staging   = "s3://${aws_s3_bucket.lake.bucket}/athena-results/mcp/"
