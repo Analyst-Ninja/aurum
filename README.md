@@ -14,21 +14,21 @@
 flowchart LR
     YF["Yahoo Finance<br/>daily + 1-min OHLCV"] --> ING
     ED["SEC EDGAR<br/>financial statements"] --> ING
-    ING["Ingestion<br/>(config-driven feeds)"] --> PG[("Postgres<br/>bronze / silver / gold")]
-    PG -->|dbt| FEAT["gold.mart_features<br/>+ training set"]
-    FEAT --> ML["Modeling<br/>LightGBM, purged walk-forward,<br/>SHAP feature selection"]
+    ING["Ingestion<br/>(AthenaDataSource)"] --> LAKE[("S3 + Glue Data Catalog<br/>aurum_landing / bronze / silver / gold")]
+    LAKE -->|dbt-athena / Iceberg| FEAT["aurum_gold.mart_features<br/>+ training set"]
+    FEAT -->|UNLOAD Parquet| ML["Modeling<br/>LightGBM, purged walk-forward,<br/>SHAP feature selection"]
     ML -->|model run| INF["Inference<br/>BUY / SELL / HOLD"]
     INF --> PAPER["Paper trading<br/>Alpaca + backtest engines"]
-    PG --> MCP["MCP server<br/>read-only SQL + decisions"] <--> U(["Users / AI agents"])
+    LAKE --> MCP["MCP server<br/>aurum-mcp-readonly"] <--> U(["Users / AI agents"])
     INF --> MCP
 ```
 
-1. **Ingest** — Yahoo prices and EDGAR statements are pulled by small config-driven feeds and written straight into Postgres. Market feeds are incremental (resume from a per-symbol watermark); EDGAR feeds reload fully but are skipped if the table is fresh.
-2. **Warehouse** — dbt builds a medallion: **bronze** (mirror of landing tables) → **silver** (cleaned staging, then engineered fundamentals and technicals) → **gold** (feature marts and the training set). ML and MCP read only from gold.
-3. **Learn** — LightGBM regression on `fwd_ret_5d_excess` (5-day market-neutral excess return), purged walk-forward validation so folds cannot leak, SHAP values (LightGBM's built-in `pred_contrib`) to prune the feature set, a flat-file model registry under `models/`.
+1. **Ingest** — Yahoo prices and EDGAR statements are pulled by small config-driven feeds and written as Snappy Parquet to S3 (`landing/<table>/`), registered as external tables in AWS Glue (`aurum_landing`). Market feeds are incremental (resume from a per-symbol Athena watermark); EDGAR feeds reload fully after a batched S3 prefix truncate, skipped if the table is fresh.
+2. **Warehouse** — `dbt-athena` builds an Apache Iceberg medallion on Amazon Athena Engine v3: **`aurum_bronze`** (typed, deduped mirror of landing) → **`aurum_silver`** (cleaned staging, then engineered fundamentals and technicals) → **`aurum_gold`** (feature marts and the training set). ML and MCP read only from gold (and silver for MCP catalog inspection).
+3. **Learn** — LightGBM regression on `fwd_ret_5d_excess` (5-day market-neutral excess return) pulled via Athena `UNLOAD` Parquet, purged walk-forward validation so folds cannot leak, SHAP values (LightGBM's built-in `pred_contrib`) to prune the feature set, a flat-file model registry under `models/` and exported to S3.
 4. **Decide** — the newest trained run scores the latest date: top decile BUY, bottom decile SELL, rest HOLD. A stale-date guard refuses old data. `replay` backtests that rule against a momentum baseline.
 5. **Trade on paper** — `src/paper` turns decisions into Alpaca paper orders, keeps a ledger, and cross-checks backtests across four engines.
-6. **Ask** — a local or hosted MCP server lets AI agents inspect the gold tables, run read-only SQL and fetch decisions.
+6. **Ask** — a local or hosted MCP server lets AI agents inspect `aurum_gold`/`aurum_silver`, run read-only SQL via the `aurum-mcp-readonly` workgroup (1 GB scan cutoff), and fetch decisions.
 
 Every step on AWS is scheduled (see [Deployment](#deployment)).
 
@@ -36,38 +36,41 @@ Every step on AWS is scheduled (see [Deployment](#deployment)).
 
 | Part | What it does | Where | Docs |
 |---|---|---|---|
-| Ingestion | Yahoo OHLCV (1d, 1min) and EDGAR income / cash-flow / balance-sheet statements (yearly + quarterly) into Postgres | `src/ingestion/` | [Framework guide](docs/ingestion/datasource-framework.md), [EDGAR strategy](docs/ingestion/edgar-incremental-ingestion.md) |
-| Warehouse | dbt medallion on Postgres: 8 bronze, 3 staging, 5 intermediate, 4 gold models, 3 seeds, full test suite. `gold.mart_features` is about 2.9M rows across 503 symbols, 2000 to today | `src/transformation/aurum_dwh/` | [Warehouse guide](docs/warehouse/dwh-medallion.md), [Data dictionary](docs/warehouse/data-dictionary.md) |
-| Modeling | train, evaluate, select-features, compare, backtest, predict, export | `src/modeling/` | [Modeling design](docs/modeling/modeling-design.md), [Runbook](docs/modeling/pipeline-runbook.md) |
+| Ingestion | Yahoo OHLCV (1d, 1min) and EDGAR income / cash-flow / balance-sheet statements (yearly + quarterly) as Snappy Parquet into S3 + Glue `aurum_landing` (`AthenaDataSource`; legacy `PostgresDataSource` retained) | `src/ingestion/` | [Framework guide](docs/ingestion/datasource-framework.md), [EDGAR strategy](docs/ingestion/edgar-incremental-ingestion.md) |
+| Warehouse | `dbt-athena` medallion on Athena Engine v3 + Apache Iceberg: 8 bronze, 3 staging, 5 intermediate, 4 gold models, 3 seeds, full test suite (`PASS=45 WARN=2 ERROR=0` on `int_technicals_daily+`). Verified live on AWS: `aurum_gold.mart_training_set` 2,882,284 rows (95.7s), `aurum_gold.mart_stock_screener` 492 rows (5.7s) | `src/transformation/aurum_dwh/` | [Warehouse guide](docs/warehouse/dwh-medallion.md), [Data dictionary](docs/warehouse/data-dictionary.md), [Migration roadmap](docs/warehouse/athena-migration-roadmap.md) |
+| Modeling | train (Athena `UNLOAD` Parquet), evaluate, select-features, compare, backtest, predict, export (`20261231-c77acd9-narrow` verified live) | `src/modeling/` | [Modeling design](docs/modeling/modeling-design.md), [Runbook](docs/modeling/pipeline-runbook.md) |
 | Inference | `decide` and `replay` from the newest trained run | `src/inference/` | [Inference](docs/inference/inference.md) |
-| MCP server | tools `list_tables`, `describe_table`, `run_query`, `refresh_catalog`, `get_decisions`, `score_symbols`; stdio or streamable-HTTP | `src/mcp/` | [MCP design](docs/mcp/mcp-server-design.md) |
+| MCP server | tools `list_tables`, `describe_table`, `run_query`, `refresh_catalog`, `get_decisions`, `score_symbols` over Athena (`aurum-mcp-readonly`); stdio or streamable-HTTP; live on EC2 | `src/mcp/` | [MCP design](docs/mcp/mcp-server-design.md) |
 | Paper trading | Alpaca paper broker, simulated broker, ledger, vectorbt / backtrader / Lumibot cross-check | `src/paper/` | [Paper trading](docs/paper/paper-trading.md) |
-| AWS | RDS, ECS Fargate, Step Functions, EventBridge, EFS, S3, SNS, MCP host on EC2 — all Terraform | `infra/terraform/` | [AWS deployment](docs/infra/aws-deployment-plan.md), [IaC](docs/operations/infra-as-code.md) |
+| AWS | S3 data lake, Glue, Athena Engine v3, ECS Fargate, Step Functions, EventBridge, EFS, S3 artifacts, SNS, MCP host on EC2 — all Terraform (RDS gated behind `var.rds_enabled = false`) | `infra/terraform/` | [AWS deployment](docs/infra/aws-deployment-plan.md), [IaC](docs/operations/infra-as-code.md) |
 | CI/CD | lint, tests, Sonar, Terraform validate, gated apply that ships images | `.github/workflows/` | [CI/CD](docs/operations/cicd.md) |
 
 ## Quickstart
 
-Python 3.12, managed with [uv](https://docs.astral.sh/uv/). Postgres runs locally (or on RDS). The full walkthrough from an empty machine to a backtest is in [`docs/operations/local-setup.md`](docs/operations/local-setup.md).
+Python 3.12, managed with [uv](https://docs.astral.sh/uv/). The warehouse runs on **Amazon Athena + S3 + AWS Glue + Apache Iceberg** (no local Postgres required). The full walkthrough from an empty machine to a backtest is in [`docs/operations/local-setup.md`](docs/operations/local-setup.md).
 
 **1. `.env` in the repo root** (never commit it):
 
 ```
 SEC_USER_AGENT=Your Name your@email.com   # EDGAR returns 403 without an honest one
-HOST=localhost
-PORT=5432
-AURUM_USERNAME=...
-AURUM_PASSWORD=...
+AWS_REGION=us-east-1
+AURUM_LAKE_BUCKET=aurum-lake-<account_id>
+AURUM_ATHENA_WORKGROUP=aurum-pipeline
+AURUM_ATHENA_STAGING_DIR=s3://aurum-lake-<account_id>/athena-results/pipeline/
+AURUM_GLUE_CATALOG=awsdatacatalog
 ALPACA_API_KEY=...        # only for src/paper
 ALPACA_SECRET_KEY=...     # only for src/paper
 ```
+
+(Legacy `HOST`, `PORT`, `AURUM_USERNAME`, `AURUM_PASSWORD` are only needed if using `PostgresDataSource` or `rds_enabled = true`.)
 
 **2. Install.** Dependencies are split into groups so each workload installs only what it needs:
 
 | Group | Holds | Needed for |
 |---|---|---|
-| default | pandas, sqlalchemy, yfinance, edgartools, … | ingestion |
-| `dbt` | dbt-postgres | warehouse build |
-| `modeling` | lightgbm, scikit-learn, scipy, pyarrow, matplotlib, boto3, asyncpg | modeling, inference, tests |
+| default | pandas, boto3, pyarrow, sqlalchemy, yfinance, edgartools, … | ingestion, shared Athena client |
+| `dbt` | dbt-athena (`>=1.9.0`, locked `1.11.3`) | warehouse build |
+| `modeling` | aiobotocore, lightgbm, scikit-learn, scipy, matplotlib | modeling, inference, tests |
 | `mcp` | mcp SDK | MCP server |
 | `paper` | alpaca-py | paper trading |
 | `backtesting` | backtrader, vectorbt | backtest cross-check |
@@ -89,14 +92,15 @@ uv run python -m src.ingestion.cli -c src/ingestion/configs/yahoo/ohlcv_1d.yaml 
 uv run python -m src.ingestion.cli -c src/ingestion/configs/edgar/income_statements_quarterly.yaml -d 2026-01-01
 ```
 
-`-f` defaults to **True** (full load), so incremental runs need `-f False`. On an empty database a full load runs whatever `-f` says.
+`-f` defaults to **True** (full load), so incremental runs need `-f False`. When the Glue landing table does not exist yet, a full load runs whatever `-f` says.
 
 **4. Build the warehouse:**
 
 ```bash
+export DBT_PROFILES_DIR="$PWD/docker/dbt"   # or mirror it into ~/.dbt/profiles.yml
 cd src/transformation/aurum_dwh
 uv run --group dbt dbt deps && uv run --group dbt dbt seed
-uv run --group dbt dbt build        # bronze → silver → gold, with tests
+uv run --group dbt dbt build        # aurum_bronze → aurum_silver → aurum_gold (Iceberg), with tests
 ```
 
 **5. Train, decide, trade on paper:**
@@ -109,7 +113,7 @@ uv run --group paper python -m src.paper.cli rebalance --dry-run
 
 **6. MCP server:** `uv run --group mcp python -m src.mcp.server`
 
-**Or use Docker.** One pinned image runs all four workloads: `ingest`, `dbt`, `model`, `infer`. It reaches the host's Postgres through `host.docker.internal`:
+**Or use Docker.** One pinned image runs all four workloads: `ingest`, `dbt`, `model`, `infer`. It reaches AWS Athena using your `.env` and mounted `~/.aws`:
 
 ```bash
 docker compose -f docker-compose.modeling.yml build trainer
@@ -141,9 +145,9 @@ Rules that matter:
 - **dbt runs after every ingest**, so gold is never as-of two different dates. `dbt` and `train` stay separate states: a dbt failure must never reach training.
 - Failures publish to the `aurum-alerts` SNS topic **and** end the execution red.
 - On the 1st the machines run in order: market + EDGAR + dbt at 06:00, train at 12:00, market + dbt at 22:30.
-- Models and data live on EFS; run reports are exported to a private S3 bucket (365-day retention). RDS is Postgres 17 (`db.m7g.large`); a monthly budget guardrail is set (default $150).
-- An optional MCP host (`t3.micro` EC2) serves a read-only role on `gold` and `silver`. It has no public ingress; reach it with an SSM port-forward (`scripts/mcp-tunnel.sh`).
-- Cost and security caveats (the RDS security group defaults to `0.0.0.0/0`, the MCP server has no auth of its own) are in [`docs/security/risks.md`](docs/security/risks.md).
+- Models and data live on EFS; run reports are exported to a private S3 bucket (365-day retention). The warehouse is **serverless on S3 + AWS Glue + Apache Iceberg + Amazon Athena Engine v3**: lake bucket `aurum-lake-<account_id>` (`landing/`, `warehouse/<schema>/<table>/<uuid>/`, `athena-results/{pipeline,mcp}/`, `athena-unload/<uuid>/`), 4 Glue databases (`aurum_landing`, `aurum_bronze`, `aurum_silver`, `aurum_gold`), and 2 workgroups (`aurum-pipeline` 20 GB scan cutoff, `aurum-mcp-readonly` 1 GB scan cutoff). Legacy RDS (`rds.tf`) is gated behind `var.rds_enabled = false` and not provisioned by default; the monthly budget guardrail defaults to **$25**.
+- The MCP host (`t3.micro` EC2) is live and serves read-only Athena queries on `aurum_gold` and `aurum_silver` via `aurum-mcp-readonly` (IAM denies `aurum_landing` and `aurum_bronze`). It has no public ingress; reach it with an SSM port-forward (`scripts/mcp-tunnel.sh`).
+- Security caveats (the MCP server has no auth of its own, and enabling legacy `rds_enabled = true` defaults the RDS security group to `0.0.0.0/0`) are in [`docs/security/risks.md`](docs/security/risks.md).
 
 ## CI/CD
 
@@ -156,7 +160,7 @@ GitHub Actions, all pinned by commit SHA:
 ## Not built yet
 
 - Kafka producers and consumers, the realtime websocket feed, and news ingestion (no sentiment exists anywhere).
-- Snowflake — the dbt project targets Postgres.
+- Snowflake — the dbt project targets Amazon Athena + Apache Iceberg (`dbt-athena`).
 - Airflow — scheduling is Step Functions. `airflow/` and `src/feed/` are empty placeholders, and `main.py` is empty.
 - Streaming (live) inference — inference is batch, daily.
 - Real-money trading and MLflow. Paper trading only; the registry is flat files.
@@ -165,7 +169,7 @@ GitHub Actions, all pinned by commit SHA:
 
 ## Data sources & cost
 
-Market and filing data are free: Yahoo Finance (unofficial API), SEC EDGAR (public, 10 req/s cap, honest `User-Agent` required), the Wikipedia S&P 500 list, and an Alpaca paper account (free, IEX feed). The AWS footprint is the real cost; the guardrail budget defaults to $150 a month.
+Market and filing data are free: Yahoo Finance (unofficial API), SEC EDGAR (public, 10 req/s cap, honest `User-Agent` required), the Wikipedia S&P 500 list, and an Alpaca paper account (free, IEX feed). The AWS footprint is the real cost; after moving off RDS to Athena + Iceberg, the guardrail budget defaults to $25 a month.
 
 ## Documentation
 
@@ -177,6 +181,7 @@ Full index with folder layout: [`docs/README.md`](docs/README.md).
 | [Technical specification](docs/architecture/TECHNICAL_SPEC.md) | The target architecture and build phases |
 | [Ingestion framework](docs/ingestion/datasource-framework.md) | Datasources, feeds, configs; how to add a source |
 | [Warehouse guide](docs/warehouse/dwh-medallion.md) | Layers, model DAG, feature formulas, point-in-time lag, how to add a feature |
+| [Athena migration roadmap](docs/warehouse/athena-migration-roadmap.md) | Completed migration from RDS Postgres to Athena + S3 + Glue + Iceberg (PRs #107–#109) |
 | [Modeling design](docs/modeling/modeling-design.md) | Framing, target, metrics, known biases; five companion docs |
 | [Inference](docs/inference/inference.md) | The decision rule and replay |
 | [MCP server](docs/mcp/mcp-server-design.md) | Tools, transports, hosting |

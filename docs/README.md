@@ -35,7 +35,7 @@ docs/
 | set up from an empty machine | [`operations/local-setup.md`](operations/local-setup.md) |
 | query the warehouse | [`warehouse/data-dictionary.md`](warehouse/data-dictionary.md) |
 | add a feature, or change a model | [`warehouse/dwh-medallion.md`](warehouse/dwh-medallion.md) |
-| migrate the warehouse from RDS Postgres to Amazon Athena + Iceberg | [`warehouse/athena-migration-roadmap.md`](warehouse/athena-migration-roadmap.md) |
+| review the completed RDS Postgres → Amazon Athena + Iceberg migration | [`warehouse/athena-migration-roadmap.md`](warehouse/athena-migration-roadmap.md) |
 | add a new data source | [`ingestion/datasource-framework.md`](ingestion/datasource-framework.md) |
 | train a model, or understand what we predict | [`modeling/modeling-design.md`](modeling/modeling-design.md) |
 | change the feature set | [`modeling/feature-selection-shap.md`](modeling/feature-selection-shap.md) |
@@ -53,7 +53,7 @@ docs/
 |---|---|
 | [`TECHNICAL_SPEC.md`](architecture/TECHNICAL_SPEC.md) | Spec v2.0 — full component design, constraints, build phases, target repo layout. **The target, not the code.** |
 | `AURUM_ArchitectureDiagram_drawio.png` | The system diagram from the spec (target) |
-| `AURUM_Architecture_AsBuilt.drawio` (+ `.xml`) | The system as built: AWS, Postgres, dbt, modeling, MCP |
+| `AURUM_Architecture_AsBuilt.drawio` (+ `.xml`) | Pre-Athena system diagram (Postgres era); see [`warehouse/athena-migration-roadmap.md`](warehouse/athena-migration-roadmap.md) for the live Athena + Iceberg architecture |
 | `AURUM_Architecture_Plain.drawio`, `AURUM_Architecture_Simple.drawio` | Plain-language and simplified variants |
 | `aurum-architecture.html` (+ `.archify.json`, `.visual-check.*`) | Interactive architecture diagram and its render checks |
 | `aurum-class-diagram.html`, `aurum-module-map.html` | Class and module maps. Check which parts are target before relying on them |
@@ -71,7 +71,7 @@ docs/
 |---|---|
 | [`dwh-medallion.md`](warehouse/dwh-medallion.md) | The medallion as built: layer map, model DAG, feature catalogue with formulas, the point-in-time lag decision, the incremental-lookback rule, how to add a feature, the SHAP loop, known approximations |
 | [`data-dictionary.md`](warehouse/data-dictionary.md) | Every field in every layer — landing, bronze, silver, gold — with types, grains and gotchas |
-| [`athena-migration-roadmap.md`](warehouse/athena-migration-roadmap.md) | End-to-end roadmap and implementation contract for migrating AURUM from RDS Postgres to Amazon Athena + S3 + AWS Glue + Apache Iceberg (`dbt-athena`), including SQL dialect rewrites, IAM read-only MCP design, cost breakdown, and user deployment checklist |
+| [`athena-migration-roadmap.md`](warehouse/athena-migration-roadmap.md) | **Completed & verified on AWS (PRs #107–#109).** Implementation contract and verification record for migrating AURUM from RDS Postgres to Amazon Athena + S3 + AWS Glue + Apache Iceberg (`dbt-athena`), including SQL dialect rewrites, IAM read-only MCP design, cost breakdown, and live timings |
 
 ### warehouse/rationale/ — why, not what
 
@@ -108,7 +108,7 @@ run monthly on AWS.
 
 | Doc | Content |
 |---|---|
-| [`mcp-server-design.md`](mcp/mcp-server-design.md) | The read-only MCP server over Postgres `gold`: catalog from dbt `target/*.json` with an `information_schema` fallback, six tools (`list_tables`, `describe_table`, `run_query`, `refresh_catalog`, `get_decisions`, `score_symbols`), stdio and streamable-HTTP transports, the read-only role, and the EC2 host. Supersedes `architecture/TECHNICAL_SPEC.md` §3.9 for Postgres |
+| [`mcp-server-design.md`](mcp/mcp-server-design.md) | The read-only MCP server over Athena **`aurum_gold` and `aurum_silver`** (`aurum-mcp-readonly`, 1 GB scan cutoff; IAM denies `aurum_landing` and `aurum_bronze`): catalog from dbt `target/*.json` with an `information_schema` fallback, six tools (`list_tables`, `describe_table`, `run_query`, `refresh_catalog`, `get_decisions`, `score_symbols`), stdio and streamable-HTTP transports, and the live EC2 host. Supersedes `architecture/TECHNICAL_SPEC.md` §3.9 |
 
 ## paper/ — as built
 
@@ -129,7 +129,7 @@ run monthly on AWS.
 
 | Doc | Content |
 |---|---|
-| [`aws-deployment-plan.md`](infra/aws-deployment-plan.md) | The AWS deployment **as built**: RDS Postgres, one image on ECR run as four ECS Fargate task definitions, three Step Functions state machines on EventBridge Scheduler crons, Terraform. Carries the schedule DAG, why the ten-state modelling chain collapsed into one task, the abandoned $20/month ceiling, the code constraints that shape it, and a troubleshooting table. Epic [#71](https://github.com/Analyst-Ninja/aurum/issues/71) |
+| [`aws-deployment-plan.md`](infra/aws-deployment-plan.md) | The AWS deployment **as built**: one image on ECR run as four ECS Fargate task definitions, three Step Functions state machines on EventBridge Scheduler crons, Terraform, now backed by S3 + Glue + Athena Engine v3 + Iceberg (legacy RDS gated behind `var.rds_enabled = false`). Carries the schedule DAG, why the ten-state modelling chain collapsed into one task, the abandoned $20/month ceiling, the code constraints that shape it, and a troubleshooting table. Epic [#71](https://github.com/Analyst-Ninja/aurum/issues/71) |
 
 ## security/
 

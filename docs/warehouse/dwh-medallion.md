@@ -1,11 +1,14 @@
 # AURUM data warehouse — the medallion as built
 
-> **Status: built and running.** This document describes `src/transformation/aurum_dwh/` as it
-> exists in code, not a target design. It replaces `dwh-medallion-plan.md`, which was the approved
-> plan (GH-33 … GH-36) and has been folded into this file.
+> **Status: built and running on Amazon Athena + S3 + AWS Glue + Apache Iceberg (`dbt-athena`).**
+> This document describes `src/transformation/aurum_dwh/` as it exists in code, not a target design.
+> It replaces `dwh-medallion-plan.md`, which was the approved plan (GH-33 … GH-36) and has been folded
+> into this file.
 >
-> Numbers quoted below were measured against the local Postgres warehouse on **2026-09-05**.
-> They will drift as data lands; the shapes and rules will not.
+> Live AWS gold-layer builds and tests were verified in **December 2026** (PRs #107–#109; see
+> [`athena-migration-roadmap.md`](athena-migration-roadmap.md)). Historical per-table bronze/silver
+> counts below marked **2026-09-05** were measured on the pre-cutover Postgres warehouse and are
+> retained for scale context; the shapes and rules are unchanged.
 
 Contents:
 
@@ -27,19 +30,18 @@ Contents:
 
 ## What exists
 
-A dbt project against **local Postgres** (database `aurum`), not Snowflake. The `aurum_dwh`
-profile in `~/.dbt/profiles.yml` targets it; the separate `aurum` profile pointing at Snowflake is
-unused by this project. `macros/generate_schema_name.sql` is overridden so the layer schemas are
-written verbatim as `bronze`, `silver`, `gold` instead of being prefixed with the profile schema.
+A dbt project using **`dbt-athena>=1.9.0` (locked `1.11.3`)** against **Amazon Athena Engine v3 (Trino)** and **AWS Glue Data Catalog** (`awsdatacatalog`), not Snowflake or Postgres. `docker/dbt/profiles.yml` (used inside containers and mirrored in `~/.dbt/profiles.yml` for host runs) targets the S3 data lake `s3://$AURUM_LAKE_BUCKET/warehouse/` with `s3_data_naming: schema_table_unique`. `macros/generate_schema_name.sql` is overridden so the layer schemas are written verbatim as **`aurum_bronze`**, **`aurum_silver`**, **`aurum_gold`** instead of being prefixed with the profile schema.
 
-| Layer | Schema | Models | Materialization |
+All 20 models are **Apache Iceberg** (`table_type='iceberg'`, Parquet/Snappy). Large time-series models are partitioned to prune scans while staying under Athena's 100-partition CTAS limit: `br_ohlcv_1d`, `stg_ohlcv_daily`, `int_technicals_daily`, `int_features_daily`, `mart_features`, `mart_training_set`, and `mart_feature_summary` use **`year(date)`**; `br_ohlcv_1min` uses **`month(datetime)`**. Continuous numeric and price columns use **`DOUBLE`**.
+
+| Layer | Glue Database | Models | Materialization |
 |---|---|---|---|
-| Bronze | `bronze` | 8 `br_*` mirrors + 3 seeds | `incremental`, `delete+insert` |
-| Silver staging | `silver` | 3 `stg_*` | `incremental` (2) / `table` (1) |
-| Silver intermediate | `silver` | 5 `int_*` | `incremental` (3) / `table` (2) |
-| Gold | `gold` | 4 `mart_*` | `table` |
+| Bronze | `aurum_bronze` | 8 `br_*` mirrors + 3 seeds | `incremental`, `table_type='iceberg'`, `incremental_strategy='merge'` |
+| Silver staging | `aurum_silver` | 3 `stg_*` | `incremental` (`merge`, 2) / `table` (1) |
+| Silver intermediate | `aurum_silver` | 5 `int_*` | `incremental` (`merge`, 3) / `table` (2) |
+| Gold | `aurum_gold` | 4 `mart_*` | `table`, `table_type='iceberg'` |
 
-235 dbt tests are defined (`dbt ls --resource-type test`, checked 2026-10-25: schema/source tests plus 7 singular tests in `tests/`). This is the one place the count is kept; other docs say "all dbt tests". Two of them — the
+235 dbt tests are defined (`dbt ls --resource-type test`, checked 2026-10-25: schema/source tests plus 7 singular tests in `tests/`). This is the one place the count is kept; other docs say "all dbt tests". Live AWS verification on `int_technicals_daily+` returned **`PASS=45 WARN=2 ERROR=0`**. Two tests — the
 `net_margin` and `price_to_earnings` range tests on `mart_features` — are configured with warn/error
 thresholds rather than zero tolerance, because a small number of rows genuinely sit outside the
 bounds; see [Known approximations](#known-approximations-and-debt).
@@ -48,9 +50,17 @@ bounds; see [Known approximations](#known-approximations-and-debt).
 nothing downstream reads it. News/sentiment is not ingested anywhere, so no model has a sentiment
 column. Kafka, Snowflake and Airflow are not in this path.
 
-Measured size, 2026-09-05:
+Verified live on AWS (**Dec 2026**, Athena Engine v3 / Iceberg):
 
-| Relation | Rows | Notes |
+| Relation | Rows | Build Time | Notes |
+|---|---:|---:|---|
+| `aurum_gold.mart_stock_screener` | 492 | 5.7s | one row per symbol |
+| `aurum_gold.mart_training_set` | 2,882,284 | 95.7s | after the tradability filter |
+| `aurum_gold.mart_feature_summary` | 2,882,284 | 19.4s | narrowed to `seeds/selected_features.csv` |
+
+Historical pre-cutover size snapshot (**2026-09-05**, Postgres, retained for layer-ratio reference):
+
+| Relation (legacy schema) | Rows | Notes |
 |---|---:|---|
 | `bronze.br_ohlcv_1d` | 2,941,914 | 503 symbols, 2000-01-03 → 2026-09-02 |
 | `silver.stg_ohlcv_daily` | 2,935,412 | 6,502 bad-tick rows dropped |
@@ -72,21 +82,21 @@ flowchart TD
         ED["EDGAR statement feeds x6"]
     end
 
-    subgraph land["Postgres aurum, schema public - landing"]
+    subgraph land["S3 landing/ + Glue aurum_landing (External Parquet)"]
         L1["ohlcv_1d, ohlcv_1min"]
         L2["income / cashflow / balance_sheet<br/>x quarterly + yearly"]
     end
 
-    subgraph br["schema bronze - typed, deduped mirror"]
-        B["br_* models: dedupe on MD5_HASH,<br/>cast types, UPPERCASE to snake_case"]
+    subgraph br["aurum_bronze - Iceberg typed, deduped mirror"]
+        B["br_* models: dedupe on md5_hash,<br/>cast types (double/date/timestamp)"]
     end
 
-    subgraph si["schema silver"]
+    subgraph si["aurum_silver - Iceberg"]
         S["stg_* - cleaned to business grain"]
         I["int_* - technicals, PIT fundamentals, ratios"]
     end
 
-    subgraph go["schema gold"]
+    subgraph go["aurum_gold - Iceberg"]
         G["mart_* - feature store, training set,<br/>selected view, screener"]
     end
 
@@ -99,11 +109,9 @@ flowchart TD
 
 Rules that hold across the whole warehouse:
 
-- **Nothing outside bronze reads `source('landing', ...)`.** Dedup and typing happen once.
-- **Uppercase stops at bronze.** Landing identifiers are quoted uppercase (`"SYMBOL"`, `"ADJ CLOSE"`);
-  everything from `br_*` down is plain snake_case.
-- **ML and MCP read only gold.** `mart_features` for inference, `mart_training_set` /
-  `mart_feature_summary` for training, `mart_stock_screener` for the future NL→SQL server.
+- **Nothing outside `aurum_bronze` reads `source('landing', ...)`.** Dedup and typing happen once.
+- **Lowercase `snake_case` everywhere in the lake.** `AthenaDataSource` normalizes landing column names at the sink boundary (`"ADJ CLOSE"` → `adj_close`), and everything from `aurum_landing` through `aurum_gold` uses unquoted `snake_case`.
+- **ML and MCP read only gold** (MCP may also inspect `aurum_silver` catalogs; IAM denies `aurum_landing` and `aurum_bronze`). `mart_features` for inference, `mart_training_set` / `mart_feature_summary` for training, `mart_stock_screener` for the FastMCP server.
 
 ---
 
@@ -111,7 +119,7 @@ Rules that hold across the whole warehouse:
 
 ```mermaid
 flowchart LR
-    subgraph src["source: landing (schema public)"]
+    subgraph src["source: landing (Glue aurum_landing)"]
         SRC1["ohlcv_1d"]
         SRC2["6 statement tables"]
     end
@@ -196,14 +204,18 @@ Model inventory:
 
 ### Bronze — mirror, three jobs only
 
-1. **Deduplicate.** `src/ingestion` writes with `to_sql(if_exists='append')`, so a re-run appends
-   duplicate rows and the EDGAR feeds re-land their whole history every run. Bronze keeps one row per
-   `MD5_HASH`, ordered by `EXECUTION_ID desc, RUN_DATE desc` — the execution id is a
+1. **Deduplicate.** `AthenaDataSource` appends a new Snappy Parquet file on every write (and legacy
+   `PostgresDataSource` uses `to_sql(if_exists='append')`), so a re-run appends duplicate rows and
+   the EDGAR feeds re-land their whole history every run. Bronze keeps one row per `md5_hash`,
+   ordered by `execution_id desc, run_date desc` — the execution id is a
    `YYYYMMDD_HHMMSSssssss` stamp, so a descending string sort is chronological.
-2. **Type.** Landing columns are whatever pandas inferred: prices as `double precision`, `RUN_DATE`
-   as text. Bronze casts prices to `numeric` (float drift compounds once returns and ratios are built
-   on them), volume to `bigint`, dates to `date`.
-3. **Rename.** `"ADJ CLOSE"` → `adj_close`, and so on.
+2. **Type.** Landing columns are whatever PyArrow/pandas inferred: prices as `double`, `run_date`
+   as `string`. Bronze casts continuous numeric and price columns to **`double`** (never bare
+   `decimal`, which Trino treats as `decimal(38, 0)` and truncates fractional digits; chained
+   financial ratios also risk decimal overflow), volume to `bigint`, dates to `date`, and timestamps
+   to `timestamp`.
+3. **Rename & standardize.** `AthenaDataSource` already normalizes column names to `snake_case`
+   at the sink boundary (`"ADJ CLOSE"` → `adj_close`), and bronze projects clean, explicit names.
 
 Bronze does **not** clean. Bad ticks, unparsed period labels and inconsistent bars all survive into
 bronze on purpose — filtering there would make the mirror untestable against landing.
@@ -344,7 +356,7 @@ flowchart TB
         G1["read: window_lookback_days = 900 calendar days<br/>(~621 trading days)"]
         G2["compute: every window has a full frame"]
         G3["write: only the window_rewrite_days = 90 day tail<br/>the leading edge is warm-up and is WRONG"]
-        G4["delete+insert over that tail<br/>result: bit-identical to a full refresh"]
+        G4["Iceberg merge over that tail<br/>result: bit-identical to a full refresh"]
         G1 --> G2 --> G3 --> G4
     end
 ```
@@ -355,8 +367,8 @@ flowchart TB
    its first 251 have no complete 252-day window. Those rows already exist in the target, computed
    correctly by an earlier run against real history. Re-emitting them replaces correct values with
    degraded ones.
-3. **`delete+insert`, not append** — so a row computed near a previous slice edge is replaced rather
-   than kept alongside.
+3. **`incremental_strategy='merge'`, not append** — Iceberg merges on `unique_key` so a row computed
+   near a previous slice edge is replaced rather than kept alongside.
 
 ### The rule, stated the way that survives contact with reality
 
@@ -440,12 +452,12 @@ family and Amihud, because that is how a horizon return is quoted.
 | Feature | Formula | Reading |
 |---|---|---|
 | `vol_21d/63d/252d` | `stddev_samp(log_ret) over N * sqrt(252)` | annualized realized volatility |
-| `parkinson_vol_21d` | `sqrt(mean(ln(H/L)^2) / (4 ln 2)) * sqrt(252)` | high-low estimator, ~5× more efficient than close-to-close at the same sample size; blind to overnight gaps, which is why both are kept |
-| `downside_dev_21d` | `sqrt(mean(least(log_ret,0)^2)) * sqrt(252)` | Sortino convention: up days are zeroed, not dropped |
+| `parkinson_vol_21d` | `sqrt(greatest(mean(ln(H/L)^2) / (4 ln 2), 0e0)) * sqrt(252)` | high-low estimator, ~5× more efficient than close-to-close at the same sample size; blind to overnight gaps, which is why both are kept. Clamped with `greatest(..., 0e0)` against IEEE 754 sliding-window subtraction drift (PR #109) |
+| `downside_dev_21d` | `sqrt(greatest(mean(least(log_ret,0)^2), 0e0)) * sqrt(252)` | Sortino convention: up days are zeroed, not dropped; clamped with `greatest(..., 0e0)` against IEEE 754 drift (PR #109) |
 | `atr_14` / `atr_pct` | simple 14-bar mean of Wilder true range; `atr_14 / adj_close` | average daily range |
 | `max_drawdown_252d` | `min(adj_close / max(adj_close) over 252 - 1) over 252` | deepest peak-to-trough in the trailing year; negative by construction |
 | `sharpe_21d`, `sharpe_63d` | `(mean(log_ret) - rf_daily) / stddev(log_ret) * sqrt(252)`, `rf_daily = risk_free_annual / 252` | risk-adjusted return |
-| `beta_252d` | `regr_slope(log_ret, market_log_ret)` over 252 rows, requiring `regr_count >= 200` | market sensitivity |
+| `beta_252d` | `regr_slope(log_ret, market_log_ret)` over 252 rows, requiring `count(both non-null) >= 200` | market sensitivity (Trino has no `regr_count`) |
 | `market_corr_252d` | `corr(log_ret, market_log_ret)` over the same frame, same 200-row floor | |
 | `idio_vol_252d` | `vol_252d * sqrt(1 - market_corr_252d^2)` | residual volatility; exact for a univariate OLS fit, so no second pass is needed |
 
@@ -463,8 +475,8 @@ family and Amihud, because that is how a horizon return is quoted.
 
 | Feature | Formula | Note |
 |---|---|---|
-| `rsi_14` | Cutler's RSI: `100 - 100/(1 + avg_gain_14 / avg_loss_14)` on **simple** 14-bar means | Wilder's recursive smoother has no Postgres window equivalent. `avg_loss = 0` returns 100 explicitly |
-| `macd`, `macd_signal`, `macd_hist` | `ma_12 - ma_26`; 9-bar mean of that; their difference — on **simple** moving averages | documented deviation from the 12/26/9 EMA convention: Postgres has no window EMA and a recursive CTE over ~2.9M rows is not viable. The column is a relative trend measure either way and is z-scored before any model sees it |
+| `rsi_14` | Cutler's RSI: `100 - 100/(1 + avg_gain_14 / avg_loss_14)` on **simple** 14-bar means | Wilder's recursive smoother has no SQL window equivalent (Postgres or Trino). `avg_loss = 0` returns 100 explicitly |
+| `macd`, `macd_signal`, `macd_hist` | `ma_12 - ma_26`; 9-bar mean of that; their difference — on **simple** moving averages | documented deviation from the 12/26/9 EMA convention: neither Postgres nor Trino has a window EMA and a recursive CTE over ~2.9M rows is not viable. The column is a relative trend measure either way and is z-scored before any model sees it |
 | `bollinger_pctb_20` | `(close - (ma_20 - 2σ)) / 4σ` | 0 at the lower band, 1 at the upper |
 | `bollinger_width_20` | `4σ / ma_20` | volatility regime |
 | `stoch_k_14` | `(close - low_14) / (high_14 - low_14) * 100`, clamped to [0,100] | the clamp is not cosmetic: `adj_close` is landed while `adj_low` is derived, so a bar that closed exactly at its low lands a whisker below zero on ~3.6k of 2.9M rows |
@@ -508,7 +520,7 @@ Resolution, pivot and TTM happen here.
 |---|---|---|
 | Profitability | `gross_margin` / `operating_margin` / `net_margin` | `*_ttm / revenue_ttm` |
 | | `roe`, `roa` | `net_income_ttm / total_equity`, `/ total_assets` |
-| | `roic` | `operating_income_ttm × (1 − effective tax rate) / (equity + total_debt − cash)`. Tax rate derived per period and clamped to [0, 0.60], falling back to the 21% statutory rate; excess cash is not capital the business earns a return on |
+| | `roic` | `operating_income_ttm × (1 − effective tax rate) / (equity + total_debt − cash)`. Tax rate derived per period and clamped to [0, 0.60], falling back to the 21% statutory rate via `coalesce(least(greatest(..., 0e0), 0.60e0), 0.21e0)` (under Trino NULL propagation, the 21% fallback actually fires); excess cash is not capital the business earns a return on |
 | Growth | `{revenue,eps,net_income,ocf,shares_change}_growth_qoq` | `(curr − prev_1) / abs(prev_1)`, quarterly rows only, and only when the previous row really is 60–120 days back |
 | | `…_growth_yoy` | four rows back (quarterly) or one row back (annual), and only when that period sits 300–430 days earlier. `abs()` in the denominator: a swing from −10 to +5 is an improvement, and dividing by a negative base would report it as a collapse |
 | Leverage | `debt_to_equity` | `total_debt / total_equity` |
@@ -589,11 +601,12 @@ derived columns per feature, computed **per date across the universe**:
 
 Four implementation choices that are easy to get wrong:
 
-- **Winsorize before the z-score.** One bad tick otherwise drags the mean and standard deviation of the
-  whole cross-section, and every other symbol's z-score moves with it.
-- **`greatest()`/`least()` ignore NULLs in Postgres.** A null feature clamped without an explicit
-  `case` guard comes back as the 1st-percentile value and enters the cross-section as a real
-  observation at the bottom of the distribution. Every clamp here carries the guard.
+- **Winsorize before the z-score (using `approx_percentile` in Trino).** One bad tick otherwise drags the mean and standard deviation of the
+  whole cross-section, and every other symbol's z-score moves with it. `mart_features` computes
+  per-date 1st/99th bounds and sector medians via `approx_percentile(cast(feature as double), ...)`.
+- **Null clamps carry explicit `case` guards.** Postgres ignored NULLs in `greatest()`/`least()`,
+  whereas Trino propagates NULLs. Keeping the explicit `case when ... is null then null` guard makes
+  the behavior clear and portable across both engines.
 - **`ntile()` is not used for deciles.** It buckets every row in the partition *including nulls*, so a
   feature that is 30% null would see its real values squeezed into deciles 1–7. Ranking against
   `count(feature)` — non-nulls only — keeps the ten buckets spanning observed values.
@@ -668,8 +681,7 @@ reads (see [the rule](#the-incremental-lookback-rule)), convert to calendar days
 `window_lookback_days` still exceeds that plus `window_rewrite_days`. Raise the var if it does not.
 Never use an unbounded frame.
 
-**3. Guard every denominator** with `nullif(..., 0)`, and remember that `greatest()`/`least()` swallow
-NULLs in Postgres.
+**3. Guard every denominator** with `nullif(..., 0e0)`, use explicit `DOUBLE` literals (`0e0`, `1e0`, ...) so Trino never mixes `DOUBLE` and `DECIMAL`, and guard `greatest()`/`least()` deliberately (Trino propagates NULLs, whereas Postgres ignored them). Clamp any sliding-window `sqrt(avg(...))` with `greatest(..., 0e0)` against IEEE 754 subtraction drift.
 
 **4. Carry it to gold.** Add the column to the relevant block in `mart_features`'s `base` CTE. If it
 should be ranked across the universe, add its name to the `xs_features` list at the top of
@@ -699,11 +711,11 @@ the full-vs-incremental checksum in [Commands and verification](#commands-and-ve
 
 ```mermaid
 flowchart LR
-    MT["gold.mart_training_set<br/>all features + targets"] --> TR["src/modeling<br/>train GBT, walk-forward folds"]
+    MT["aurum_gold.mart_training_set<br/>all features + targets"] --> TR["src/modeling<br/>train GBT, walk-forward folds"]
     TR --> SH["TreeSHAP (booster pred_contrib)<br/>rank by mean abs SHAP"]
     SH --> SEED["seeds/selected_features.csv<br/>feature_name, rank, mean_abs_shap,<br/>selected, model_version"]
     SEED --> DBT["dbt seed + dbt run --select mart_feature_summary"]
-    DBT --> MS["gold.mart_feature_summary<br/>the narrowed training view"]
+    DBT --> MS["aurum_gold.mart_feature_summary<br/>the narrowed training view"]
     MS --> TR
 ```
 
@@ -735,13 +747,20 @@ dbt lives in the **`dbt` dependency group**, not the default sync, so `--group d
 every invocation. The project directory must be the dbt project root.
 
 ```bash
+export AWS_REGION=us-east-1
+export AURUM_LAKE_BUCKET=aurum-lake-<account_id>
+export AURUM_ATHENA_WORKGROUP=aurum-pipeline
+export AURUM_ATHENA_STAGING_DIR="s3://${AURUM_LAKE_BUCKET}/athena-results/pipeline/"
+export AURUM_GLUE_CATALOG=awsdatacatalog
+export DBT_PROFILES_DIR="$PWD/docker/dbt"        # or mirror into ~/.dbt/profiles.yml
+
 cd src/transformation/aurum_dwh
 
-uv run --group dbt dbt debug                      # profile aurum_dwh reaches Postgres aurum
+uv run --group dbt dbt debug                      # profile aurum_dwh reaches Amazon Athena
 uv run --group dbt dbt deps                       # dbt_utils + dbt_expectations
-uv run --group dbt dbt seed                       # company_meta, concept_map, selected_features
+uv run --group dbt dbt seed                       # company_meta, concept_map, selected_features (aurum_bronze)
 
-uv run --group dbt dbt build --select bronze      # models + tests, one layer at a time
+uv run --group dbt dbt build --select bronze      # Iceberg models + tests, one layer at a time
 uv run --group dbt dbt build --select silver
 uv run --group dbt dbt build --select gold
 
@@ -755,9 +774,9 @@ Then the five checks dbt cannot make for you:
 1. **Split sanity.** Pick a symbol with a known split (`NVDA`, 2024-06-10) and confirm `ret_1d` there
    is small rather than ~−90%. Proves the adjusted-price path.
 2. **Feature coverage.**
-   `select count(*) filter (where price_to_earnings is null)::float / count(*) from gold.mart_features;`
+   `select cast(count_if(price_to_earnings is null) as double) / count(*) from aurum_gold.mart_features;`
    Much above ~40% means the concept map is missing tags; inspect
-   `stg_financials_long where canonical_name is null` ordered by frequency.
+   `aurum_silver.stg_financials_long where canonical_name is null` ordered by frequency.
 3. **Incremental correctness — the one that matters.** Full `dbt build`; snapshot row counts and a
    checksum over the last 30 days of `mart_features`; then re-run incrementally and confirm the
    numbers are identical. This is the only check that catches a too-short `window_lookback_days` or a
@@ -781,8 +800,8 @@ than it deserves.
 | 1 | **PIT guard is a fixed lag**, not a filing date | EDGAR ingestion carries no `filed_date` | Fundamentals are 17+ days staler than reality (mean staleness 126 days); the guard cannot be validated against truth | [GH-47](https://github.com/Analyst-Ninja/aurum/issues/47): add `filed_date`/`form_type`/`accession_no` to `_melt_statement` |
 | 2 | **Amendment rule is "latest ingest wins"** | same missing `filed_date` | Correct for a forward-running feed, wrong for an out-of-order backfill | Swap the ordering key in `stg_financials_long`; the partition is already right |
 | 3 | **Fiscal periods map to calendar quarter ends** | ingestion carries a text label (`'Q1 2024'`), not a real `period_end` | Accurate for the ~75% of the index on a December year end; shifts the rest by up to a quarter. Also produces future-dated period ends (max in the warehouse is 2027-06-30) | Ingest the real `period_end` |
-| 4 | **RSI and ATR use simple 14-bar means**, not Wilder's recursive smoothing | Postgres has no window equivalent for Wilder's smoother | Tracks the original closely; matches what most screeners report | none planned |
-| 5 | **MACD is built on SMAs, not EMAs** | no window EMA in Postgres; a recursive CTE over 2.9M rows is not viable | A documented deviation from 12/26/9. The column is a relative trend measure either way and is z-scored before any model sees it | none planned |
+| 4 | **RSI and ATR use simple 14-bar means**, not Wilder's recursive smoothing | SQL window functions (Postgres and Trino) have no equivalent for Wilder's smoother | Tracks the original closely; matches what most screeners report | none planned |
+| 5 | **MACD is built on SMAs, not EMAs** | no window EMA in Postgres or Trino; a recursive CTE over ~2.9M rows is not viable | A documented deviation from 12/26/9. The column is a relative trend measure either way and is z-scored before any model sees it | none planned |
 | 6 | **`obv_flow_21d` replaces the conventional OBV slope** | cumulative sums are not reproducible across an incremental slice | none — the bounded form carries the same signal *and* has a meaningful scale | n/a, this is the fix |
 | 7 | **53% of `stg_financials_long` rows have no `canonical_name`** | the seed maps 84 concepts; issuers tag thousands | Unmapped rows are kept with a NULL canonical name so coverage stays measurable. Coverage by *value* on the mapped line items is what matters — see `docs/warehouse/rationale/concept-map-rationale.md` | extend `seeds/concept_map.csv` |
 | 8 | **Two range tests run at threshold severity** | `net_margin < -10` on 14,339 rows (0.49%) — a quarter where revenue collapsed but losses did not; `abs(price_to_earnings) > 1000` on 8,623 rows (0.29%) — `eps_ttm` within a rounding error of zero | Thresholds are ~2× the measured counts, so a unit error, sign flip or infinity still fails loudly while a normal build stays green | none; this is why `earnings_yield` and not `price_to_earnings` is what gets ranked |

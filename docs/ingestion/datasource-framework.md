@@ -40,11 +40,11 @@ flowchart TB
 
     subgraph ds ["Datasource layer"]
         IN["input_datasource<br/>yahoo_ohlcv · edgar_financials"]
-        OUT["output_datasource<br/>postgres"]
+        OUT["output_datasource<br/>athena (default) · postgres (legacy)"]
     end
 
     API["Yahoo Finance / SEC EDGAR"]
-    PG[("Postgres landing<br/>ohlcv_1d, income_stmts_*, ...")]
+    LAKE[("S3 landing/ + Glue aurum_landing<br/>ohlcv_1d, income_stmts_*, ...")]
 
     CLI --> RUN --> FAC
     REGY --> FAC
@@ -52,7 +52,7 @@ flowchart TB
     FEED --> IN
     FEED --> OUT
     IN -->|"read_data()"| API
-    OUT -->|"get_watermarks() / write_data()"| PG
+    OUT -->|"get_watermarks() / write_data()"| LAKE
 ```
 
 **Read it top to bottom:** the CLI hands a YAML path to the runner → the runner imports every feed/datasource module so their decorators register → the factory looks up `config["type"]` → the feed builds its own input and output datasources from the nested config blocks → `run()` executes one pass.
@@ -65,10 +65,10 @@ Both are ABCs, not protocols — subclass them.
 
 | Contract | Abstract methods | Who implements it today |
 |----------|------------------|-------------------------|
-| `BaseDatasource` (`datasources/base_datasource.py`) | `read_data(run_date, watermarks) -> DataFrame`, `write_data(run_date, df)` | `OHLCVDataSource`, `FinancialStmtsDatasource`, `PostgresDataSource` |
+| `BaseDatasource` (`datasources/base_datasource.py`) | `read_data(run_date, watermarks) -> DataFrame`, `write_data(run_date, df)` | `OHLCVDataSource`, `FinancialStmtsDatasource`, `AthenaDataSource`, `PostgresDataSource` |
 | `BaseFeed` (`feed/base_feed.py`) | `process(df) -> DataFrame` | `Ohlcv1d`, `Ohlcv1min`, the six `*Statements` feeds |
 
-Every datasource implements **both** methods, but only one side does real work: API sources stub `write_data` with `...`, and the Postgres sink stubs `read_data`. Sinks additionally implement `get_watermarks`, `get_max_value`, `connect`, and `disconnect` (declared abstract on the intermediate `Database` class in `datasources/storage/db.py`).
+Every datasource implements **both** methods, but only one side does real work: API sources stub `write_data` with `...`, and storage sinks stub `read_data`. The default sink is **`AthenaDataSource`** (`datasources/storage/athena.py`, `@register_datasource("athena")`, pure `boto3` + `pyarrow` with zero dependency on `src.utils.athena`), which writes Snappy Parquet to `s3://<bucket>/landing/<table>/`, registers and evolves Glue `EXTERNAL_TABLE` metadata in `aurum_landing`, normalizes column names to `snake_case` at the sink boundary, and exposes `get_watermarks`, `get_max_value`, `truncate`, `connect`, and `disconnect`. Legacy **`PostgresDataSource`** remains in `datasources/storage/db.py` for backward compatibility (its `Database` ABC declares those sink helpers abstract).
 
 `BaseFeed` owns the entire run loop — metrics, execution id, PK stamping, error handling. A feed subclass writes **only** `process()`.
 
@@ -81,6 +81,8 @@ src/ingestion/
 ├── cli.py                        # argparse entry point: --config / --run_date / --full_load
 ├── runner.py                     # read_config → create_feed → feed.run(); imports every
 │                                 #   feed + datasource module so decorators fire (F401 ignored)
+├── freshness.py                  # staleness gate: skips feeds whose MAX(run_date) is recent
+├── truncate.py                   # empties one landing prefix/table (gated by freshness.py)
 │
 ├── factory/
 │   ├── registory.py              # DATASOURCE_REGISTRY / FEED_REGISTRY + the two decorators
@@ -95,7 +97,10 @@ src/ingestion/
 │   │       │                       #   cashflow / balance_sheet, annual or quarterly
 │   │       └── income_stmts.py     # superseded by financial_stmts.py; not imported by runner,
 │   │                               #   so "edgar_income_stmts" never registers
-│   └── storage/db.py             # Database ABC + @register_datasource("postgres")
+│   └── storage/
+│       ├── athena.py             # DEFAULT: @register_datasource("athena") AthenaDataSource
+│       │                         #   (pure boto3 + pyarrow, Snappy Parquet → S3, Glue EXTERNAL_TABLE)
+│       └── db.py                 # LEGACY: Database ABC + @register_datasource("postgres")
 │                                 #   PostgresDataSource (SQLAlchemy, to_sql append)
 │
 ├── feed/
@@ -135,7 +140,7 @@ sequenceDiagram
     participant C as cli.py
     participant R as runner.run_feed
     participant F as Feed — BaseFeed
-    participant O as PostgresDataSource
+    participant O as AthenaDataSource
     participant I as OHLCVDataSource
     participant Y as Yahoo API
 
@@ -144,7 +149,7 @@ sequenceDiagram
     R->>F: run(run_date, full_load)
     alt incremental — full_load is False
         F->>O: get_watermarks(group_by="SYMBOL", date_column="DATE")
-        O-->>F: {AAPL: 2026-08-29, ...}   (empty dict on first run)
+        O-->>F: {AAPL: 2026-08-29, ...}   (empty dict if Glue table missing)
     end
     F->>I: read_data(run_date, watermarks)
     I->>I: get_snp500_symbols, group symbols by next start date
@@ -156,7 +161,7 @@ sequenceDiagram
     I-->>F: concatenated DataFrame (empty → SUCCESS_NO_DATA, run ends)
     F->>F: process(df) — uppercase columns, drop INDEX
     F->>F: _add_write_metadata() — RUN_DATE, EXECUTION_ID, MD5_HASH
-    F->>O: write_data(run_date, df)  → connect, to_sql append, dispose
+    F->>O: write_data(run_date, df)  → snake_case, Snappy Parquet → S3, ensure/evolve Glue table
     F-->>R: metrics dict
 ```
 
@@ -165,7 +170,7 @@ The **incremental behaviour** lives in the grouping step: a symbol whose waterma
 ### The staleness gate
 
 A feed that carries `min_refresh_gap_days` in its YAML is checked **before** anything is
-fetched. `src/ingestion/freshness.py` reads `MAX("RUN_DATE")` from the landing table and
+fetched. `src/ingestion/freshness.py` reads `MAX(run_date)` (via `get_max_value("RUN_DATE")`) from the landing table via Athena and
 compares it to the run date:
 
 | Landing table | Gap vs `run_date` | Outcome |
@@ -213,46 +218,47 @@ input_datasource:
   history_floor: "2000-01-01"  # start date when a symbol has no watermark
 
 output_datasource:
-  type: "postgres"
+  type: "athena"
   name: "ohlcv_1d_sink"
-  host: "HOST"                 # ← env var NAMES, not values (os.getenv at connect time)
-  port: "PORT"
-  username: "AURUM_USERNAME"
-  password: "AURUM_PASSWORD"
-  db_name: "aurum"
-  db_schema: "public"
+  region_env: "AWS_REGION"              # ← env var NAMES, not values (os.getenv at runtime)
+  bucket_env: "AURUM_LAKE_BUCKET"
+  staging_dir_env: "AURUM_ATHENA_STAGING_DIR"
+  workgroup_env: "AURUM_ATHENA_WORKGROUP"
+  catalog_env: "AURUM_GLUE_CATALOG"
+  database_env: "AURUM_ATHENA_DB_LANDING"
+  database: "aurum_landing"
+  s3_prefix: "landing"
   table: "ohlcv_1d"
-  primary_key: "MD5_HASH"      # column that receives the hash
-  cols_for_pk:                 # required — hashed to build the deterministic key
+  primary_key: "MD5_HASH"               # column that receives the hash
+  cols_for_pk:                          # required — hashed to build the deterministic key
     - "SYMBOL"
     - "DATE"
 ```
 
-EDGAR configs swap the input block for `type: edgar_financials` with `stmt_type`
+All 8 live configs (`configs/yahoo/*.yaml` and `configs/edgar/*.yaml`) use `type: "athena"`. EDGAR configs swap the input block for `type: edgar_financials` with `stmt_type`
 (`income` | `cashflow` | `balance_sheet`), `period` (`annual` | `quarterly`), `periods`,
-`max_workers`, `timeout`, and key on `["SYMBOL", "QTR"]`.
+`max_workers`, `timeout`, and key on `["SYMBOL", "QTR", "CONCEPT"]` (or `"FY"` for yearly configs).
 
-Secrets live in `.env` at the repo root and are referenced **by name**:
+Environment variables live in `.env` at the repo root and are referenced **by name**:
 
 ```
 SEC_USER_AGENT=AURUM-Project you@example.com
-HOST=localhost
-PORT=5432
-AURUM_USERNAME=...
-AURUM_PASSWORD=...
+AWS_REGION=us-east-1
+AURUM_LAKE_BUCKET=aurum-lake-<account_id>
+AURUM_ATHENA_WORKGROUP=aurum-pipeline
+AURUM_ATHENA_STAGING_DIR=s3://aurum-lake-<account_id>/athena-results/pipeline/
+AURUM_GLUE_CATALOG=awsdatacatalog
 ```
 
-> **Gotcha:** `config["username"]` holds the *name of an environment variable*, and
-> `PostgresDataSource.connect()` resolves it with `os.getenv`. Putting a literal username in the
-> YAML yields a `None` in the connection string.
+(Legacy `PostgresDataSource` configs use `type: "postgres"` with `HOST`, `PORT`, `AURUM_USERNAME`, and `AURUM_PASSWORD`.)
+
+> **Gotcha:** `*_env` fields (and legacy `config["username"]`) hold the *name of an environment variable*, resolved via `os.getenv` at runtime. Putting a literal bucket name or username in the `*_env` field yields `None` at lookup time.
 
 ---
 
 ## 7. Conventions the framework assumes
 
-- **Uppercase columns.** Every `process()` uppercases the frame's columns, and configs
-  (`cols_for_pk`, `watermark_group_by`, `watermark_date_column`) use uppercase names. Postgres
-  identifiers are quoted in the watermark query, so case is significant.
+- **Uppercase in feeds, `snake_case` at the Athena sink boundary.** Every `process()` uppercases the frame's columns, and configs (`cols_for_pk`, `watermark_group_by`, `watermark_date_column`) use uppercase names. `AthenaDataSource` normalizes column names to `snake_case` on write (`"ADJ CLOSE"` → `adj_close`), watermark lookup, and freshness checks — preserving bit-for-bit identical `md5_hash` values from `BaseFeed._add_write_metadata`. It also casts timestamps to UTC-naive `timestamp[us]` (Athena rejects `timestamp[ns]`) and `large_string`/`object`/null columns to `string`. Legacy `PostgresDataSource` quotes uppercase identifiers directly.
 - **Deterministic primary key.** `_add_write_metadata` builds
   `md5("COL=value||COL=value")` over `cols_for_pk` (nulls become `<NULL>`) into the
   `primary_key` column, alongside `RUN_DATE` and `EXECUTION_ID`. Missing key columns raise.
@@ -315,7 +321,7 @@ You touch one datasource file, one feed file, one YAML, and one import line — 
 
 | You want to… | You change… | You do NOT touch… |
 |--------------|-------------|-------------------|
-| Land in Kafka/Snowflake instead of Postgres | add a datasource with `@register_datasource("kafka")`, swap `output_datasource.type` | any feed, any API source |
+| Land in Kafka/Snowflake/Postgres instead of Athena | swap `output_datasource.type` (e.g. `"postgres"` is already kept) or add a new `@register_datasource(...)` | any feed, any API source |
 | Replace yfinance (it broke again) | one datasource class | feeds, sinks, configs |
 | Add a new dataset from an existing API | a feed + a YAML | the datasource |
 | Run incrementally instead of a full backfill | pass `-f False` | code |
@@ -328,9 +334,8 @@ You touch one datasource file, one feed file, one YAML, and one import line — 
 
 Worth knowing before you build on this:
 
-- `Database.write_data` appends with `to_sql`, so the MD5 key is computed but **not** enforced as a
-  constraint — re-running the same window duplicates rows. Idempotent upsert is still to be built.
-- `src/ingestion/schema/` is empty; there is no schema validation layer yet.
+- `AthenaDataSource.write_data` uploads a new Snappy Parquet file on every write (and legacy `Database.write_data` appends with `to_sql`), so the MD5 key is computed but **not** enforced as a uniqueness constraint at landing — re-running the same window appends duplicate rows. `aurum_bronze` deduplicates on `md5_hash`, and EDGAR runs `truncate.py` (batched S3 `delete_objects` in chunks of 1,000, preserving Glue table metadata) before reloading.
+- `src/ingestion/schema/` is empty; there is no schema validation layer yet (Glue evolves schemas additively on write via `glue.update_table`).
 - Ingestion has a unit-test suite under `tests/ingestion/`, and CI runs it. It does not hit the network.
 
 ### Skipping fresh tables and emptying before a reload
@@ -338,11 +343,11 @@ Worth knowing before you build on this:
 Because the sink appends and the EDGAR configs reload everything, two small modules make a re-run safe:
 
 - `src/ingestion/freshness.py` — a config with `min_refresh_gap_days` (the six EDGAR configs set `10`) is checked
-  before any fetch. It reads `MAX("RUN_DATE")` from the landing table; if the gap to `run_date` is smaller than the
+  before any fetch. It reads `MAX(run_date)` (via `get_max_value("RUN_DATE")`) from the landing table; if the gap to `run_date` is smaller than the
   threshold, the feed returns `execution_status="SKIPPED_FRESH"`, `row_count=0` and **exits 0** (the CLI exits
   non-zero only on `FAILED`). A missing, empty or unparseable table counts as stale, so a first load is never gated.
   Market configs omit the key and are never gated.
 - `src/ingestion/truncate.py` — `python -m src.ingestion.truncate -c <config> [-d RUN_DATE]` empties one feed's landing
-  table, applying the same staleness check first (an ungated truncate would reset the value the gate measures). The
+  S3 prefix (or Postgres table for legacy configs), applying the same staleness check first (an ungated truncate would reset the value the gate measures). The
   AWS EDGAR task runs it per config, immediately before that config's load, so a failure halfway leaves one table
   empty rather than six.

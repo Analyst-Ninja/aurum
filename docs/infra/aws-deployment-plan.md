@@ -1,12 +1,11 @@
 # AURUM — AWS Deployment Plan
 
-**Status:** Built — infrastructure applied, every task verified by hand, and **all three
-schedules live**
+**Status:** Built and verified end-to-end on AWS — **Amazon Athena + S3 + AWS Glue + Apache Iceberg (`dbt-athena`)** live, replacing RDS PostgreSQL; all three schedules live
 ([#73](https://github.com/Analyst-Ninja/aurum/issues/73),
 [#78](https://github.com/Analyst-Ninja/aurum/issues/78),
 [#74](https://github.com/Analyst-Ninja/aurum/issues/74),
 [#75](https://github.com/Analyst-Ninja/aurum/issues/75) done)
-**Date:** 2026-09-06 (reviewed against the code 2026-10-25; MCP host, OIDC apply and destroy workflow came after the original text)
+**Date:** 2026-12-31 (updated from 2026-09-06 / 2026-10-25 after migrating from RDS Postgres to Athena + Iceberg)
 **Related:** [../operations/infra-as-code.md](../operations/infra-as-code.md) ·
 [../operations/training-container.md](../operations/training-container.md) ·
 [../operations/cicd.md](../operations/cicd.md) ·
@@ -16,13 +15,12 @@ schedules live**
 
 ## 1. Why
 
-Phase 6 is built: ingestion → the dbt medallion → `gold.mart_features` → LightGBM → backtest all run
-end to end. They run on a laptop — Postgres on `localhost`, dbt from `~/.dbt/profiles.yml`, training
-in a container with `./models` and `./data` bind-mounted, every run started by hand.
+Phase 6 is built: ingestion → the dbt medallion → `aurum_gold.mart_features` → LightGBM → backtest all run
+end to end.
 
-This plan moves that to AWS and puts it on a schedule:
+This deployment runs the full stack on AWS on a schedule:
 
-- **RDS Postgres** replaces local Postgres — landing plus bronze/silver/gold in one instance.
+- **Amazon Athena (Engine v3) + S3 + AWS Glue + Apache Iceberg (`dbt-athena`)** host the data lake — landing Snappy Parquet (`aurum_landing`) plus Iceberg `aurum_bronze` / `aurum_silver` / `aurum_gold` databases in `s3://aurum-lake-<account_id>/`. Legacy RDS Postgres (`rds.tf`), DB SSM parameters, and port-5432 security group rules are retained behind `var.rds_enabled = false` for rollback only and are **not provisioned by default**.
 - **One image on ECR**, run as **ECS Fargate tasks** for ingestion, dbt and modelling.
 - **Step Functions + EventBridge Scheduler** replace manual invocation.
 - **Terraform** owns the infrastructure; state in S3, `apply` runs in GitHub Actions on merge to `main` (or locally via `scripts/deploy.sh`) — see [`../operations/cicd.md`](../operations/cicd.md).
@@ -30,8 +28,10 @@ This plan moves that to AWS and puts it on a schedule:
 Two constraints shape everything below:
 
 1. **This is a personal project, not a platform.** Every choice takes the smaller option.
-2. ~~**Budget ceiling: $20/month.**~~ Held until the first backfill, then abandoned for the
-   database — see §5. The topology it produced was kept.
+2. **Budget ceiling: $25/month** (`monthly_budget_usd = 25`). The original ~$20 budget was
+   abandoned during the RDS phase (when `db.m7g.large` drove costs to ~$131/mo); migrating to
+   Athena + Iceberg eliminated the ~$118/mo database instance and restored steady-state cost
+   to **~$13–$16/mo** (see §5).
 
 **Not included in the scheduled chains:** Kafka/MSK, Snowflake, Airflow, automatic promotion, multiple
 environments, Multi-AZ, and any scheduled inference or paper trading (`infer decide` and `src/paper` are run on
@@ -47,7 +47,7 @@ Terraform for that host is `infra/terraform/mcp_host.tf`.
 | `aurum-semimonthly-edgar` | `cron(0 6 1,15 * ? *)` | `ingest-market` → `ingest-edgar` → `dbt` |
 | `aurum-monthly-train` | `cron(0 12 1 * ? *)` | `train` |
 
-**Every ingest is followed by the build that consumes it.** `gold.mart_features` is only as
+**Every ingest is followed by the build that consumes it.** `aurum_gold.mart_features` is only as
 fresh as the last `dbt build`, so both ingest machines end in one — putting dbt in front of
 a monthly training run instead would leave the marts up to 30 days stale for everything else
 that reads them. It always runs strictly *after* the ingest state, so a broken feed never
@@ -68,7 +68,7 @@ failure.
 **dbt runs after every ingest, not on its own cadence.** Twice-monthly builds would in fact
 be *safe* — the intermediate models read `window_lookback_days: 900` and rewrite the
 trailing `window_rewrite_days: 90`, so a 15-day gap sits at roughly 6× margin inside the
-rewrite tail. It was rejected anyway: it would make `gold.mart_features` lag prices by up to
+rewrite tail. It was rejected anyway: it would make `aurum_gold.mart_features` lag prices by up to
 two weeks between builds, and the marts are meant to be queryable, not a monthly batch
 artifact.
 
@@ -78,7 +78,7 @@ The 1st of a month carries all three, ordered along the dependency and not overl
 
 The edges below are **data** dependencies, not Step Functions transitions. Ingest states
 write landing tables, dbt reads them and builds the medallion, train reads
-`gold.mart_features`. Nothing waits on anything across machines; the ordering holds because
+`aurum_gold.mart_features`. Nothing waits on anything across machines; the ordering holds because
 each downstream job runs later in wall-clock and reads whatever is committed by then — and
 because every ingest is followed, inside its own machine, by the build that consumes it.
 
@@ -97,8 +97,8 @@ flowchart LR
     TR["train<br/>full → SHAP → narrow<br/>→ compare → backtest"]
   end
 
-  LAND[("Postgres landing<br/>public.*")]
-  GOLD[("gold.mart_features<br/>~2.9M × 228")]
+  LAND[("S3 + Glue landing<br/>aurum_landing.*")]
+  GOLD[("aurum_gold.mart_features<br/>~2.9M × 228 (Iceberg)")]
   REG[("EFS models/<br/>latest-full, latest-narrow")]
 
   IM --> LAND
@@ -123,7 +123,7 @@ ingest, then the build that consumes it, then the model that reads the build:
 
 The 06:00 → 12:00 gap is deliberate slack: the market leg plus EDGAR's ~27 minutes plus the
 build after them runs roughly two hours, leaving margin before training reads
-`gold.mart_features`. Training at 02:00 — where it sat in the first draft — would have read
+`aurum_gold.mart_features`. Training at 02:00 — where it sat in the first draft — would have read
 fundamentals up to two weeks stale while a fresher set landed four hours later.
 
 ### 2.2 The state graph
@@ -184,8 +184,8 @@ constraints are unchanged and still hold:
 - **The base config lives on EFS, not in the image.** `select-features` writes the generated
   `<config>_narrow.yaml` beside the base config, at a derived path. Keeping the base config
   at `/app/models/configs/` puts the generated sibling on EFS with no code change.
-- **The seed is copied into the dbt project directory first**, and `dbt seed` precedes
-  `dbt build --select mart_feature_summary`, because the mart reads the Postgres table
+- **The seed is written directly into the dbt project directory**, and `dbt seed` precedes
+  `dbt build --select mart_feature_summary`, because the mart reads the seeded Iceberg table
   rather than the CSV.
 
 **Promotion stays manual.** `compare` writes `comparison.json` with a `narrowed_wins`
@@ -226,7 +226,7 @@ EventBridge Scheduler (3 crons) → Step Functions (3) ──runTask.sync──�
                                        │ Catch → SNS → email              (default VPC, public
                                                                            subnets, SG no ingress)
                                                                                 │
-                                          RDS Postgres ◀───────────────────────┤
+                               S3 data lake + Glue + Athena Engine v3 ◀────────┤
                                           EFS /app/models, /app/data ◀─────────┤
                                           Yahoo / SEC ◀──── IGW, no NAT ───────┘
 ```
@@ -260,57 +260,50 @@ cpu/memory, and which env and secrets they receive.
 | DynamoDB lock table | S3 native locking (`use_lockfile = true`, TF ≥ 1.10) | One operator, one laptop |
 | Secrets Manager (**$0.40/secret/mo**) | SSM Parameter Store `SecureString` | Free. Costs managed rotation, which nothing here needs |
 | Per-layer CloudWatch alarms | One SNS topic + a Step Functions `Catch` | The requirement is "email me when a job breaks" |
-| Migrating the local warehouse with `pg_dump` | RDS starts empty; a one-off backfill rebuilds it from source | The sources are still there. The local database stays as the reference copy |
+| Always-on RDS Postgres (`db.m7g.large`, ~$118/mo) | **Amazon Athena + S3 + Glue + Iceberg** (`rds_enabled = false`) | Pay-per-query serverless warehouse eliminates idle DB spend and disk/CPU-credit exhaustion |
+| Migrating the local warehouse with `pg_dump` | S3/Glue starts empty; a one-off backfill rebuilds it from source | The sources are still there |
 
 ## 5. Cost
 
-**The $20/month ceiling was abandoned on 2026-09-06, deliberately.** The original design fit
-~$18.40/mo on a `db.t4g.micro`. During the first backfill that instance's `CPUCreditBalance`
-hit **zero** and it throttled to baseline — roughly a fifth of one core — which stalled
-ingestion and would have made the weekly `dbt build` unusable. The instance was moved to
-`db.m7g.large`, which is non-burstable and therefore has no credits to exhaust.
+Migrating from RDS (`db.m7g.large`, ~$118/mo) to **Amazon Athena Engine v3 + S3 + AWS Glue +
+Apache Iceberg** dropped the steady-state bill from **~$131/mo** to **~$13–$16/mo**, and
+`monthly_budget_usd` is lowered to **`25`**.
+
+*(Historical note: the original ~$20/mo budget was abandoned on 2026-09-06 during the RDS phase
+because a burstable `db.t4g.micro` hit zero `CPUCreditBalance` and throttled, forcing a move to
+`db.m7g.large`. Moving to serverless Athena removed the instance altogether.)*
 
 | Item | ~USD/mo |
 |---|---|
-| RDS `db.m7g.large`, 100 GB gp3, 7-day backups | 126 |
+| EC2 `t3.micro` MCP host (optional, `mcp_enabled = true`) | ~9.00 |
+| Athena Engine v3 scans ($5/TB; 20 GB pipeline / 1 GB MCP cutoffs) | ~1.00–2.00 |
+| S3 data lake (`aurum-lake-<account_id>`, lifecycle rules) + Glue catalog | ~0.50–1.50 |
 | EFS (~5 GB, IA after 7 days) | 1.00 |
-| ECR (one image, 3 tags retained) | 0.75 |
+| ECR (one image, 3 tags retained per lineage) | 0.75 |
 | Fargate on-demand — daily ingest + dbt, semi-monthly EDGAR, monthly train | 1.30 |
 | CloudWatch Logs (7-day retention) | 0.50 |
-| Public IPv4 hours (tasks, plus the RDS public address) | 0.60 |
 | Step Functions, Scheduler, SNS, SSM, S3 state | ~0.05 |
-| **Total** | **~131** |
+| **Total (with MCP host)** | **~13–16** |
 
-The architecture choices made *for* the old budget all still stand on their own merits and were
-not reverted: no NAT gateway, no interface VPC endpoints, default VPC, SSM Parameter Store
-instead of Secrets Manager, one image, flat Terraform. Together they still avoid ~$61/mo, and
-none of them cost anything in capability.
-
-`db_instance_class` is a variable, and **its default is `db.m7g.large`, deliberately.** The
-default was left at `db.t4g.medium` after the resize was made by hand, and a later
-destroy-and-recreate silently reverted the instance to a burstable class — CPU credits at 29
-of a possible 576, throttling to a 20% baseline the moment a build started. The default is
-what a rebuild falls back to, so it has to encode the decision, not the pre-decision state.
-
-Dropping to a burstable class is one apply if the build turns out not to need the headroom,
-but note it reintroduces credit burn, which is what caused the original stall.
+The legacy RDS configuration remains in `infra/terraform/rds.tf` behind `var.rds_enabled = false`
+(default off). Enabling it temporarily for rollback requires raising `monthly_budget_usd` (e.g.
+`150`) because `db_instance_class` still defaults to non-burstable `db.m7g.large`.
 
 ### Network exposure
 
-RDS is **publicly accessible and its security group admits `0.0.0.0/0` on 5432**, so the
-operator can connect from a laptop. This was a deliberate choice on 2026-09-06 over the two
-alternatives that keep the database private:
+With `rds_enabled = false`, **there is no database listening on port 5432** — no public DB IP and
+no port-5432 security group rules are provisioned. Access to the data lake (`aurum-lake-<account_id>`),
+Glue Data Catalog, and Athena workgroups is governed strictly by IAM:
 
-| Option | Why it was not taken |
-|---|---|
-| Tailscale subnet router on a `t4g.nano` in the VPC | Needs a Tailscale auth key and one more instance (~$3/mo). Tailscale's own `100.64.0.0/10` addresses cannot be used in a security group — they are CGNAT and exist only inside the tailnet, so a rule naming one matches nothing |
-| SSM Session Manager port-forward via a `t4g.nano` | No inbound ports at all, works anywhere with AWS credentials, but also one more instance |
+- `aurum-ecs-task` has Athena (`aurum-pipeline`), Glue CRUD on the four `aurum_*` databases, and
+  S3 read/write on the data lake bucket.
+- `aurum-mcp` (EC2) has read-only Athena (`aurum-mcp-readonly`), Glue read-only on `aurum_gold`
+  and `aurum_silver` only, S3 read-only on `warehouse/aurum_{gold,silver}/*`, S3 read/write on
+  `athena-results/mcp/*`, and S3 read on `artifacts/runs/*`.
+- The MCP host has zero ingress rules and is reached only via SSM Session Manager port-forward.
 
-What stands between the internet and the data is the master password — 32 random characters,
-generated at apply time and held in SSM as a `SecureString`. Connections negotiate TLS
-(`sslmode=prefer` in libpq, which RDS accepts). Narrowing `db_ingress_cidrs` to a `/32`, or
-setting `db_publicly_accessible = false` and using one of the options above, is a single
-variable change.
+*(The previous public `0.0.0.0/0` port-5432 ingress rule in `main.tf` applies only if
+`var.rds_enabled = true`.)*
 
 ## 5.1 What the first apply actually found
 
@@ -375,7 +368,7 @@ These are not preferences; each one breaks the deployment if ignored.
 | 5 | `models/latest` is a symlink repointed with `os.replace`; `data/training` is a Parquet cache | Both need POSIX semantics → **EFS**, not S3. No registry rewrite |
 | 6 | The image carries no `.git` | `AURUM_GIT_SHA` must be injected, or every run stamps `{date}-unknown` and overwrites the previous version |
 | 7 | `BaseFeed.run()` swallows exceptions and reports `execution_status: FAILED` in a dict; `run_feed()` discards that dict and `cli.main()` ignores the return | **A failed feed exits 0.** Step Functions would record a green run. Must be fixed before anything is scheduled |
-| 8 | Env var names are fixed: `HOST`, `PORT`, `AURUM_USERNAME`, `AURUM_PASSWORD`, `SEC_USER_AGENT`, `AURUM_GIT_SHA` | `src/utils/env.py` uses `load_dotenv`, which does not override real process env — so ECS-injected values win with **no code change** |
+| 8 | Shared Athena env var names are fixed: `AWS_REGION`, `AURUM_LAKE_BUCKET`, `AURUM_ATHENA_WORKGROUP`, `AURUM_ATHENA_STAGING_DIR`, `AURUM_GLUE_CATALOG`, `AURUM_ATHENA_DB_{LANDING,BRONZE,SILVER,GOLD}`, plus `SEC_USER_AGENT` and `AURUM_GIT_SHA` | `src/utils/env.py` uses `load_dotenv`, which does not override real process env — so ECS-injected values win with **no code change** |
 | 9 | Training needs ≥12 GB; 8 GB is OOM-killed with exit 137 ([training-container.md](../operations/training-container.md) §5) | The train task gets 8 vCPU / 32 GB. Unrelated to the DB instance size |
 | 12 | `ModelParams.num_threads` defaults to 4, tuned for an Apple Silicon laptop's performance cores | Fargate vCPUs are homogeneous, so an 8 vCPU task pinned to 4 threads wastes half of what it pays for. The train task sets `AURUM_NUM_THREADS=8` |
 | 10 | `seeds/selected_features.csv` is committed | The first training run needs no prior SHAP pass |
@@ -400,8 +393,10 @@ Rename `docker/modeling.Dockerfile` → **`docker/aurum.Dockerfile`**. New `dock
   layer (fast, cached, mirrors CI), add a second
   `uv sync --locked --group dbt --group modeling --no-install-project` **without** `--no-build`.
   Copy all of `src/` and `docker/`. Run `dbt deps` at build time (constraint 3).
-- `ENV DBT_PROFILES_DIR=/app/docker/dbt`. The profile templates `{{ env_var('HOST') }}`,
-  `PORT`, `AURUM_USERNAME`, `AURUM_PASSWORD`, `dbname: aurum`, `schema: bronze`, `threads: 4`.
+- `ENV DBT_PROFILES_DIR=/app/docker/dbt`. The profile targets Amazon Athena (`type: athena`,
+  `s3_data_naming: schema_table_unique`, `work_group: aurum-pipeline`, `threads: 4`), templating
+  `AURUM_ATHENA_STAGING_DIR`, `AURUM_LAKE_BUCKET`, `AWS_REGION`, `AURUM_GLUE_CATALOG`, and
+  `AURUM_ATHENA_DB_BRONZE`.
 - `docker/entrypoint.sh` — dispatch on the first argument: `ingest` → `python -m src.ingestion.cli`,
   `dbt` → `cd` to the project dir then `dbt`, `model` → `python -m src.modeling.cli`. Anything else
   is `exec`'d verbatim so `sh` and `--help` still work.
@@ -429,11 +424,13 @@ aws s3api put-bucket-versioning --bucket aurum-tfstate-<account-id> \
 
 ```
 infra/terraform/
-├── main.tf        # default VPC + subnets (data), SGs, ECR, EFS + access point, ECS cluster, logs, IAM
-├── rds.tf         # instance + subnet group
+├── main.tf        # default VPC + subnets (data), SGs, ECR, EFS + access points, S3 artifacts, ECS cluster, logs, IAM
+├── athena.tf      # S3 data lake bucket, 4 Glue databases, 2 Athena Engine v3 workgroups
+├── rds.tf         # legacy RDS Postgres (gated behind var.rds_enabled = false)
 ├── tasks.tf       # 4 task definitions
 ├── sfn.tf         # 3 state machines, 3 schedules, SNS, budget
-├── variables.tf   # region, db_password (sensitive), sec_user_agent (sensitive), alert_email, image_tag
+├── mcp_host.tf    # EC2 MCP host (t3.micro, IAM-scoped read-only Athena)
+├── variables.tf   # region, rds_enabled, monthly_budget_usd, sec_user_agent, alert_email, image_tag, mcp_image_tag
 ├── outputs.tf
 ├── versions.tf    # provider pins + S3 backend with use_lockfile = true
 └── .gitignore     # *.tfstate*, *.tfvars, .terraform/
@@ -443,28 +440,35 @@ infra/terraform/
 `init -backend=false`, `validate` and `tflint` — it starts doing real work with no edit to CI.
 
 - **Network** — `data "aws_vpc" "default"` and `data "aws_subnets"`. Two security groups: `sg-tasks`
-  (no ingress, all egress) and `sg-data` (5432 and 2049 from `sg-tasks` only).
-- **RDS** — postgres 17, `db.t4g.micro`, 30 GB gp3, `max_allocated_storage = 100` (storage
-  autoscaling), `storage_encrypted`, `publicly_accessible = false`, `backup_retention_period = 7`,
-  `deletion_protection = true`, `db_name = "aurum"`.
-- **SSM `SecureString`** — `/aurum/db_password`, `/aurum/sec_user_agent`.
+  (no ingress, all egress) and `sg-data` (2049 for EFS from `sg-tasks`; port 5432 rules only when
+  `var.rds_enabled = true`).
+- **Athena / S3 / Glue (`athena.tf`)** — S3 bucket `aurum-lake-<account_id>` (public access blocked,
+  SSE-S3 AES256, lifecycle: `athena-results/` 7d, `athena-unload/` 1d, abort incomplete multipart
+  uploads 7d); 4 Glue databases (`aurum_landing`, `aurum_bronze`, `aurum_silver`, `aurum_gold`);
+  2 Athena Engine v3 workgroups with `enforce_workgroup_configuration = true`: `aurum-pipeline`
+  (20 GB scan cutoff) and `aurum-mcp-readonly` (1 GB scan cutoff).
+- **RDS (legacy, `rds.tf`)** — gated behind `var.rds_enabled = false`; not provisioned by default.
+- **SSM `SecureString`** — `/aurum/sec_user_agent` (always). DB credentials (`/aurum/db_username`,
+  `/aurum/db_password`, `/aurum/mcp_username`, `/aurum/mcp_password`) are created only when
+  `var.rds_enabled = true`.
 - **ECR** — repo `aurum`, scan on push, lifecycle keeping the last 3 `mcp-<sha>` and the last 3 other tagged images; untagged entries are never counted. Images are built with `--provenance=false --sbom=false` so each push is one manifest (GH-105).
 - **EFS** — encrypted, mount targets in the default subnets, one access point at `uid/gid 1000`
   (matching the image's `aurum` user), `root_directory /aurum`, IA after 7 days.
 - **ECS** — cluster `aurum` with `FARGATE` and `FARGATE_SPOT`; log group `/ecs/aurum`, 7-day
   retention; an execution role (task-execution policy + `ssm:GetParameters` scoped to the two
   parameter ARNs) and a task role (EFS mount/write, `sns:Publish`).
-- **Task definitions** — one image, EFS mounted at `/app/models` and `/app/data`, env
-  `HOST`/`PORT`/`AURUM_GIT_SHA`, secrets pulled from SSM:
+- **Task definitions** — one image, EFS mounted at `/app/models` and `/app/data`, shared Athena env
+  (`AWS_REGION`, `AURUM_LAKE_BUCKET`, `AURUM_ATHENA_WORKGROUP`, `AURUM_ATHENA_STAGING_DIR`,
+  `AURUM_GLUE_CATALOG`, `AURUM_ATHENA_DB_{LANDING,BRONZE,SILVER,GOLD}`), `AURUM_GIT_SHA`,
+  `AURUM_ARTIFACTS_BUCKET`, and `SEC_USER_AGENT` from SSM (`HOST`/`PORT`/`AURUM_USERNAME`/
+  `AURUM_PASSWORD` only when `rds_enabled = true`):
 
   | Task definition | cpu / memory | capacity |
   |---|---|---|
-  | `aurum-ingest-market` | 1024 / 2048 | Spot |
-  | `aurum-ingest-edgar` | 1024 / 4096 | Spot |
-  | `aurum-dbt` | 2048 / 4096 | Spot |
-  | `aurum-train` | 4096 / 16384 | On-demand |
-
-  Training stays on-demand so a 30-minute run is not interrupted at minute 28.
+  | `aurum-ingest-market` | 2048 / 8192 | On-demand |
+  | `aurum-ingest-edgar` | 1024 / 4096 | On-demand |
+  | `aurum-dbt` | 2048 / 4096 | On-demand |
+  | `aurum-train` | 8192 / 32768 | On-demand |
 - A `Makefile` target: `make push TAG=$(git rev-parse --short HEAD)` — ECR login,
   `docker build --platform linux/amd64`, tag, push. The platform flag is mandatory on Apple silicon.
 
@@ -488,19 +492,17 @@ there is no NAT.
    `backtest`. Also copy the base config and the seed CSV onto EFS under `/app/models/configs/`
    and `/app/models/seeds/`, which §2.1 depends on.
 
-**Accept when** `gold.mart_features` holds ~2.9 M rows across 503 symbols, `dbt test` gives the
+**Accept when** `aurum_gold.mart_features` holds ~2.9 M rows across 503 symbols, `dbt test` gives the
 documented result (**all tests pass, 2 warn on the known outliers, 0 error**), and one `models/<date>-<sha>/` exists with `metrics.json`
 and `backtest/summary.json` — carrying a real sha, not `unknown`.
-
-The local Postgres is not decommissioned. It stays as the reference copy until a full week of
-scheduled runs is green.
 
 ## 10. Part 4 — Schedules, alerts, documentation (built)
 
 `infra/terraform/sfn.tf` — three `aws_sfn_state_machine`, three `aws_scheduler_schedule`
 (`flexible_time_window { mode = "OFF" }`, `schedule_expression_timezone = "UTC"`), two IAM
-roles, the SNS email subscription and the budget. New variables `alert_email` (no default —
-an unset address means failures are silent) and `monthly_budget_usd` (default 150).
+roles, the SNS email subscription and the budget. New variables `alert_email` (no default — an unset address means failures are silent) and
+`monthly_budget_usd` (default **25** for the Athena + Iceberg stack; raise to e.g. 150 while
+`rds_enabled = true`).
 
 `aws_iam_role.aurum-sfn` carries `ecs:RunTask` on the four task definitions conditioned on
 `ecs:cluster`, `ecs:StopTask`/`DescribeTasks` on `*` (task ARNs are generated at run time),
@@ -508,10 +510,8 @@ an unset address means failures are silent) and `monthly_budget_usd` (default 15
 `sns:Publish`. `aws_iam_role.aurum-scheduler` carries only `states:StartExecution` on the
 three machines.
 
-`aws_budgets_budget.aurum-monthly` is **$150**, not the $20 the original plan carried. That
-ceiling was abandoned on 2026-09-06 when RDS moved to `db.m7g.large` (§5); a budget set
-below known steady-state cost alerts every month and gets ignored. It notifies at 80 %
-`ACTUAL` and 100 % `FORECASTED`.
+`aws_budgets_budget.aurum-monthly` is **$25** (lowered from $150 after migrating off RDS
+`db.m7g.large`; see §5). It notifies at 80 % `ACTUAL` and 100 % `FORECASTED`.
 
 **The SNS email subscription lands as `pending confirmation`.** Terraform cannot click the
 link. Until someone does, every failure is silent.
@@ -525,8 +525,8 @@ link. Until someone does, every failure is silent.
 | Execution green, but no data landed | a feed swallowed its exception | `src/ingestion/cli.py` exits 1 on `execution_status == "FAILED"` — verify the image is new enough to carry it |
 | `train` exits 137 | OOM; 8 GB is not enough for a 2.9M × 228 panel | the task definition is 8 vCPU / 32 GB ([training-container.md](../operations/training-container.md) §5) |
 | `ingest-market` exits 137 with a bare `Killed` right after "Writing data" | a **first load**, not an increment: the landing table does not exist, so `get_watermarks` returns `{}` and the feed pulls 503 symbols from 2000 to today. The task is sized for daily increments | back-fill once with `run-task --overrides '{"cpu":"4096","memory":"30720",…}'`, one feed at a time; after that the watermark exists and the nightly run fits. `write_data` chunks at 50k rows, which bounds the batch but not the pull |
-| `dbt build` dies with `SSL SYSCALL error: EOF detected` | RDS restarted, or `CPUCreditBalance` hit zero on a burstable class | `db.m7g.large` is non-burstable; check `apply_immediately` modifications are not in flight |
-| `dbt build` exits 1 with `could not extend file ... No space left on device` | RDS is out of disk. The gold build holds `mart_features` and `mart_training_set` (~2.9M × 228 each) at once, plus one set of temp sort/hash spill files **per dbt thread** | `db_allocated_storage` is 100 GB. Autoscaling will not rescue this — it needs free space under 10% sustained and holds a 6-hour cooldown, while the build consumed 18 GB in ~35 minutes. Watch `FreeStorageSpace` |
+| `dbt build` fails with `Query exhausted resources` or `BYTES_SCANNED_LIMIT_EXCEEDED` | Athena workgroup cutoff hit (`aurum-pipeline` is 20 GB; `aurum-mcp-readonly` is 1 GB) | Inspect query execution ID in Athena console; narrow partitions/window or adjust cutoff in `athena.tf` |
+| `AccessDeniedException` on Athena/Glue/S3 | Task or MCP role lacks scoped permission on a database/prefix | Check `main.tf` (`aurum-ecs-task`) or `mcp_host.tf` (`aurum-mcp` is limited to `aurum_gold`/`aurum_silver` and `athena-results/mcp/*`) |
 | SEC returns 403 | `SEC_USER_AGENT` unset or dishonest | it is on **every** task, not just EDGAR — `yahoo/ohlcv.py` scrapes the S&P 500 universe from Wikipedia, which also refuses anonymous traffic |
 | `models/latest` missing | no train has run against this EFS filesystem yet | run `aurum-monthly-train` once by hand |
 | dbt profile not found | `DBT_PROFILES_DIR` or the working directory | the entrypoint `cd`s to `/app/src/transformation/aurum_dwh`; profiles come from `docker/dbt/` |
@@ -564,7 +564,8 @@ for m in daily_market semimonthly_edgar monthly_train; do
 done
 
 # EDGAR truncate: run the machine TWICE and confirm the count does not double
-psql -c "select count(*) from income_stmts_quarterly;"
+aws athena start-query-execution --work-group aurum-pipeline \
+  --query-string "SELECT count(*) FROM aurum_landing.income_stmts_quarterly"
 
 # failure path — break it on purpose, do not assume. The execution must end FAILED
 # *and* an email must arrive.
@@ -572,29 +573,30 @@ aws ecs run-task --cluster aurum --task-definition aurum-dbt --launch-type FARGA
   --network-configuration "$(terraform output -raw run_task_network_configuration)" \
   --overrides '{"containerOverrides":[{"name":"aurum","command":["sh","-c","exit 1"]}]}'
 
-# warehouse correctness, with a local .env pointed at the RDS endpoint
+# warehouse correctness, with local AWS creds + Athena env vars in .env
 cd src/transformation/aurum_dwh && uv run --group dbt dbt test    # all tests, 2 warn on documented outliers, 0 error
-psql -c "select count(*), count(distinct symbol), max(date) from gold.mart_features;"
+aws athena start-query-execution --work-group aurum-pipeline \
+  --query-string "SELECT count(*), count(distinct symbol), max(date) FROM aurum_gold.mart_features"
 ```
 
 **Done when** a full week of daily runs plus the 1st-of-month EDGAR and training runs completes
-green unattended, `gold.mart_features` advances with nobody typing anything, two consecutive
+green unattended, `aurum_gold.mart_features` advances with nobody typing anything, two consecutive
 EDGAR runs leave the landing row counts flat, a new `models/<date>-<sha>-full/` and
 `…-narrow/` appear with `metrics.json`, `comparison.json` and `backtest/summary.json`, a
 deliberately broken job ends `FAILED` **and** produces an email, and month-to-date cost tracks
-under `monthly_budget_usd`.
+under `monthly_budget_usd` (`25`).
 
 ## 12. Risks
 
 | Risk | Mitigation |
 |---|---|
-| RDS is too small for the gold build | Resolved by moving to `db.m7g.large` (§5); watch `FreeableMemory` |
-| SEC 403s the Fargate address | Measured in Part 3: it does not (§5.1). Fall back to running EDGAR locally against RDS if that ever changes |
+| Runaway Athena scan cost | Enforced workgroup cutoffs (`aurum-pipeline` 20 GB, `aurum-mcp-readonly` 1 GB) with `enforce_workgroup_configuration = true` |
+| Stale transient `UNLOAD` or query result objects in S3 | `src/modeling/data/loader.py` deletes `athena-unload/<uuid>/` in `finally:`; bucket lifecycle expires `athena-unload/` (1d), `athena-results/` (7d), and incomplete multiparts (7d) |
+| SEC 403s the Fargate address | Measured in Part 3: it does not (§5.1). Fall back to running EDGAR locally if that ever changes |
 | Task stuck in `PROVISIONING` | Missing `assignPublicIp=ENABLED` — there is no NAT to fall back on |
 | The backfill is far slower than it is locally | Expected, and it is one-off. Run it attended |
-| A single model exhausts the disk faster than autoscaling reacts | Measured on 2026-09-06: 18 GB → 0 in ~35 minutes. `db_allocated_storage` is provisioned at 100 GB up front rather than left to autoscale |
 | Spot interruption kills a run | Not applicable — everything runs on-demand Fargate (§3) |
 | The dbt group breaks the image build | The second sync layer drops `--no-build`; CI's install path is untouched |
 | A model version stamps as `{date}-unknown` | `AURUM_GIT_SHA = var.image_tag` on the modelling tasks |
 | The entrypoint change breaks documented commands | Compose and both docs are updated in the same change as the Dockerfile |
-| No DB password rotation (SSM, not Secrets Manager) | Accepted to save $0.40/mo. Rotation is a manual `terraform apply` with a new variable |
+| Legacy RDS needed for rollback | `rds.tf`, DB SSM params, and port-5432 SG rules stay gated behind `var.rds_enabled = false` |

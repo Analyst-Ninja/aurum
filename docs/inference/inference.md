@@ -29,7 +29,7 @@ the decision rule.
 ## Run it
 
 ```bash
-# local — needs Postgres (gold.mart_features) and a run under models/
+# local — needs AWS credentials, Athena env vars (aurum_gold.mart_features), and a run under models/
 uv run --group modeling python -m src.inference.cli decide
 uv run --group modeling python -m src.inference.cli decide --asof 2026-09-05   # history; skips the stale guard
 uv run --group modeling python -m src.inference.cli replay                      # backtest the rule, with momentum baseline
@@ -63,17 +63,18 @@ Two tools on the MCP server, same code path and same output as the CLI:
 - `score_symbols(symbols, asof=None, version=None)` — deciles are ranked against the whole day's
   universe, then filtered, so `AAPL` gets the same answer as in `get_decisions`.
 
-They read `gold.mart_features` through the read-only role and write nothing. LightGBM is imported
-inside the tool, so `run_query` and start-up cost the same as before. The config comes from
-`AURUM_INFERENCE_CONFIG` (default: the narrow config).
+They read `aurum_gold.mart_features` through the read-only `aurum-mcp-readonly` Athena workgroup and
+write nothing. LightGBM is imported inside the tool, so `run_query` and start-up cost the same as
+before. The config comes from `AURUM_INFERENCE_CONFIG` (default: the narrow config).
 
 ## Concurrency
 
 The predict path is async end to end (`run.decide_day`, `resolve.resolve_run`, the two MCP tools):
 
-- **S3** is read with `aiobotocore` (aiohttp underneath) and **Postgres** with `asyncpg` through
-  SQLAlchemy's async engine. The run lookup and the database read are awaited together, so a call costs
-  the slower of the two, not their sum.
+- **S3** is read with `aiobotocore` (aiohttp underneath) and **Athena** with `AthenaClient.query_rows`
+  (boto3) executed inside `asyncio.to_thread`. Both are awaited together via `asyncio.gather`, so a
+  call costs the slower of the two, not their sum. Using `query_rows` rather than `UNLOAD` keeps
+  single-day reads (~503 rows) compatible with the read-only `aurum-mcp-readonly` workgroup.
 - Feature building and LightGBM scoring are CPU work with no async library; they run in a worker
   thread (`asyncio.to_thread`) so they never hold the event loop. At most one scoring runs at a time
   (memory on the 1 GiB host).
@@ -85,12 +86,16 @@ The predict path is async end to end (`run.decide_day`, `resolve.resolve_run`, t
 
 ## On the EC2 MCP host
 
-The `--target mcp` image now includes the `modeling` group, `src/inference` and `src/modeling`, and the
-host's instance role can read `runs/*` in the artifacts bucket; the unit passes
-`AURUM_ARTIFACTS_BUCKET`. The first call downloads the model (≈0.1 MB) and later calls reuse it. A new
-monthly run is picked up on the next call. **Check memory on first deploy:** LightGBM, pandas and scipy
-add a few hundred MB to a server that idled at ~145 MB on a 1 GiB `t3.micro`; move
-`mcp_instance_type` to `t3.small` if it swaps. Only the newest date is read, never the training panel.
+The `--target mcp` image includes the `modeling` group, `src/inference` and `src/modeling`, and the
+host's instance role (`aurum-mcp`) can run read-only Athena queries on `aurum-mcp-readonly`, read
+Glue/S3 for `aurum_gold` and `aurum_silver` (plus read/write on `athena-results/mcp/*`), and read
+`runs/*` in the artifacts bucket; the systemd unit passes `AURUM_ARTIFACTS_BUCKET` and the Athena
+env vars (`AWS_REGION`, `AURUM_LAKE_BUCKET`, `AURUM_ATHENA_WORKGROUP`, `AURUM_ATHENA_STAGING_DIR`,
+`AURUM_GLUE_CATALOG`, `AURUM_MCP_WORKGROUP`, `AURUM_MCP_STAGING_DIR`, `AURUM_MCP_SCHEMAS`). The first
+call downloads the model (≈0.1 MB) and later calls reuse it. A new monthly run is picked up on the
+next call. **Check memory on first deploy:** LightGBM, pandas and scipy add a few hundred MB to a
+server that idled at ~145 MB on a 1 GiB `t3.micro`; move `mcp_instance_type` to `t3.small` if it
+swaps. Only the newest date is read, never the training panel.
 
 ## Not built
 

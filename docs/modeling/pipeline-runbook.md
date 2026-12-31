@@ -30,9 +30,11 @@ uv sync --group modeling            # ML deps (lightgbm, matplotlib, sklearn, sc
 uv sync --group dbt                 # warehouse deps, separate on purpose
 ```
 
-`.env` at the repo root supplies `HOST`, `PORT`, `AURUM_USERNAME`, `AURUM_PASSWORD`,
-`SEC_USER_AGENT`. Postgres must be reachable — the whole pipeline reads from the
-`aurum` database, not from files.
+`.env` at the repo root supplies `AWS_REGION`, `AURUM_LAKE_BUCKET`, `AURUM_ATHENA_WORKGROUP`,
+`AURUM_ATHENA_STAGING_DIR`, `AURUM_GLUE_CATALOG`, `AURUM_ATHENA_DB_LANDING`,
+`AURUM_ATHENA_DB_BRONZE`, `AURUM_ATHENA_DB_SILVER`, `AURUM_ATHENA_DB_GOLD`, and
+`SEC_USER_AGENT`, with AWS credentials supplied via `~/.aws` (or the ECS task IAM role). The
+pipeline reads from **Amazon Athena (Engine v3) + AWS Glue + Apache Iceberg (`dbt-athena`)**.
 
 **What this is about:** the modelling code imports a ~400 MB ML stack that the
 ingestion runtime must never pay for, so it lives in its own dependency group. dbt is
@@ -50,10 +52,11 @@ cd -
 ```
 
 **What this is about:** turning raw Yahoo prices and SEC EDGAR filings into a clean
-feature panel. Three layers — bronze mirrors the landing tables, silver engineers
-technicals and financials, gold assembles the ML-ready marts.
+feature panel. Three Iceberg layers built by `dbt-athena` — `aurum_bronze` mirrors the
+`aurum_landing` external Parquet tables, `aurum_silver` engineers technicals and financials,
+`aurum_gold` assembles the ML-ready marts.
 
-**What you end up with:** `gold.mart_training_set` — ~2.9M rows, one per (symbol,
+**What you end up with:** `aurum_gold.mart_training_set` — ~2.9M rows, one per (symbol,
 date), 193 features plus the prediction targets. This is the only thing the model
 ever reads.
 
@@ -72,6 +75,12 @@ uv run python -m src.modeling.cli train -c src/modeling/configs/lgbm_xs_excess_5
 each stock's next-5-day return *minus the market's*. Predicting the raw return would
 just teach the model to predict the market, which is a different (and harder, and less
 useful) job.
+
+**How the data is loaded:** `src/modeling/data/loader.py` reads `aurum_gold.mart_training_set`
+via Athena `UNLOAD` to `s3://<lake>/athena-unload/<uuid>/` (Snappy Parquet), streams the
+shards through PyArrow into `data/training/<table>_<max_date>.parquet`, and deletes the
+transient S3 prefix in a `finally:` block. Subsequent runs with the same `max(date)` hit
+the local Parquet cache directly.
 
 **How the data is split:** 321 monthly folds. Folds 1–120 are burn-in, 121–297 are the
 evaluation window used to pick hyperparameters, and 298+ (the last 24 months) are the
@@ -158,8 +167,8 @@ cd -
 ```
 
 **What this is about:** the seed is a CSV in git — reviewable in a pull request — and
-`gold.mart_feature_summary` rebuilds itself to project only the selected columns.
-Order matters: the mart reads the *Postgres table*, not the CSV, so `seed` must run
+`aurum_gold.mart_feature_summary` rebuilds itself to project only the selected columns.
+Order matters: the mart reads the *seeded Iceberg table*, not the CSV, so `seed` must run
 before `build`.
 
 ---
@@ -280,7 +289,8 @@ better but trades worse is not an improvement.
 uv run python -m src.modeling.cli predict -c <config> --version latest --asof 2026-09-05
 ```
 
-Ranks the current universe with the promoted model. It reads `mart_features`, which by
+Ranks the current universe with the promoted model. It reads `aurum_gold.mart_features`
+(via `AthenaClient.query_rows` for single-day reads in `src/inference/run.py`), which by
 construction has no target columns, and replays the stored feature manifest — a column
 that moved or went missing raises here rather than producing confident nonsense.
 
