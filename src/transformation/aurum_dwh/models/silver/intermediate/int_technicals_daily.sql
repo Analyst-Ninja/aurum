@@ -227,18 +227,27 @@ rolling as (
             sample size. Blind to overnight gaps, which is why both are kept.
         #}
         sqrt(
-            avg(power(ln(adj_high / nullif(adj_low, 0e0)), 2e0)) over w_21
-            / (4e0 * ln(2e0))
+            greatest(
+                avg(power(ln(adj_high / nullif(adj_low, 0e0)), 2e0)) over w_21
+                / (4e0 * ln(2e0)),
+                0e0
+            )
         ) * sqrt(252e0)                              as parkinson_vol_21d,
 
         {#
             Downside deviation: the same dispersion measure but counting only
             losses. least(log_ret, 0e0) zeroes the up days rather than dropping
             them, which is the Sortino convention. Under Trino NULL propagation,
-            bar 1 returns NULL so avg() skips the undefined return.
+            bar 1 returns NULL so avg() skips the undefined return. Clamped at
+            0e0 to guard against IEEE 754 sliding-window subtraction drift
+            producing -1e-16 and NaN from sqrt().
         #}
-        sqrt(avg(power(least(log_ret, 0e0), 2e0)) over w_21) * sqrt(252e0)
-                                                     as downside_dev_21d,
+        sqrt(
+            greatest(
+                avg(power(least(log_ret, 0e0), 2e0)) over w_21,
+                0e0
+            )
+        ) * sqrt(252e0)                              as downside_dev_21d,
 
         {#
             ATR on a simple 14-bar mean of true range. Wilders original uses
