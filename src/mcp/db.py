@@ -1,10 +1,10 @@
-"""Read-only Postgres access for the MCP server.
+"""Read-only Amazon Athena access for the MCP server.
 
-Safety is the database's job, not this module's: the engine opens every session with
-``default_transaction_read_only=on`` and a ``statement_timeout``, and each query runs in a
-``SET TRANSACTION READ ONLY`` transaction that is rolled back. There is deliberately no
-``commit()`` in this file. ``check_select`` only exists to turn the obvious mistakes into
-a clear error before Postgres turns them into an opaque one.
+Safety is the IAM role and workgroup's job, not this module's: the EC2 MCP host runs
+queries in ``aurum-mcp-readonly`` (1 GB scan cutoff, read-only Glue/S3 scope limited to
+``aurum_gold`` and ``aurum_silver``) with a timeout that calls ``stop_query_execution``.
+``check_select`` only exists to turn the obvious mistakes into a clear error before Athena
+turns them into an opaque one.
 
 stdout is the JSON-RPC stream under the stdio transport, so everything here logs to stderr.
 """
@@ -17,22 +17,18 @@ import time
 from functools import lru_cache
 from typing import Any
 
-from sqlalchemy import create_engine, text
-from sqlalchemy.engine import URL, Engine
-from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
-
+from src.utils.athena import AthenaClient, AthenaQueryError, AthenaSettings
 from src.utils.env import load_env
 
 logging.basicConfig(level=logging.INFO, stream=sys.stderr)
 logger = logging.getLogger("aurum.mcp")
 
-ALLOWED_FIRST_WORDS = ("select", "with", "explain", "show")
+ALLOWED_FIRST_WORDS = ("select", "with", "explain", "show", "describe")
 
 
 def allowed_schemas() -> list[str]:
     load_env()
-    raw = os.getenv("AURUM_MCP_SCHEMAS", "gold")
+    raw = os.getenv("AURUM_MCP_SCHEMAS", "aurum_gold")
     return [s.strip() for s in raw.split(",") if s.strip()]
 
 
@@ -41,73 +37,24 @@ def max_rows_ceiling() -> int:
     return int(os.getenv("AURUM_MCP_MAX_ROWS", "1000"))
 
 
-@lru_cache(maxsize=1)
-def get_engine() -> Engine:
-    """Build the engine on first use, so importing the server never touches the network."""
+def timeout_seconds() -> float:
     load_env()
-    user = os.getenv("AURUM_MCP_USERNAME")
-    password = os.getenv("AURUM_MCP_PASSWORD")
-    if not user:
-        logger.warning(
-            "AURUM_MCP_USERNAME unset - falling back to AURUM_USERNAME, the warehouse "
-            "owner. Create the read-only role in infra/sql/mcp_readonly_role.sql."
-        )
-        user, password = os.getenv("AURUM_USERNAME"), os.getenv("AURUM_PASSWORD")
-
-    timeout_ms = int(os.getenv("AURUM_MCP_TIMEOUT_MS", "30000"))
-    url = URL.create(
-        "postgresql",
-        username=user,
-        password=password,
-        host=os.getenv("HOST"),
-        port=int(os.getenv("PORT", "5432")),
-        database=os.getenv("AURUM_MCP_DB_NAME", "aurum"),
-    )
-    return create_engine(
-        url,
-        pool_size=1,
-        pool_pre_ping=True,
-        connect_args={
-            "application_name": "aurum-mcp",
-            "options": (
-                "-c default_transaction_read_only=on "
-                f"-c statement_timeout={timeout_ms}"
-            ),
-        },
-    )
+    return int(os.getenv("AURUM_MCP_TIMEOUT_MS", "30000")) / 1000.0
 
 
 @lru_cache(maxsize=1)
-def get_async_engine() -> AsyncEngine:
-    """asyncpg twin of ``get_engine`` for the decision tools, with the same credentials and
-    the same guards: read-only by default and a statement timeout, set per session."""
-    load_env()
-    user = os.getenv("AURUM_MCP_USERNAME")
-    password = os.getenv("AURUM_MCP_PASSWORD")
-    if not user:
-        logger.warning("AURUM_MCP_USERNAME unset - falling back to AURUM_USERNAME")
-        user, password = os.getenv("AURUM_USERNAME"), os.getenv("AURUM_PASSWORD")
-
-    url = URL.create(
-        "postgresql+asyncpg",
-        username=user,
-        password=password,
-        host=os.getenv("HOST"),
-        port=int(os.getenv("PORT", "5432")),
-        database=os.getenv("AURUM_MCP_DB_NAME", "aurum"),
+def get_client() -> AthenaClient:
+    """Build the Athena client on first use, so importing the server never touches AWS."""
+    settings = AthenaSettings.from_env(
+        workgroup_env="AURUM_MCP_WORKGROUP",
+        workgroup_default="aurum-mcp-readonly",
+        workgroup_fallback_env="AURUM_ATHENA_WORKGROUP",
+        staging_dir_env="AURUM_MCP_STAGING_DIR",
+        staging_dir_fallback_env="AURUM_ATHENA_STAGING_DIR",
+        staging_dir_subdir="mcp",
+        timeout_s=timeout_seconds(),
     )
-    return create_async_engine(
-        url,
-        pool_size=1,
-        pool_pre_ping=True,
-        connect_args={
-            "server_settings": {
-                "application_name": "aurum-mcp",
-                "default_transaction_read_only": "on",
-                "statement_timeout": os.getenv("AURUM_MCP_TIMEOUT_MS", "30000"),
-            }
-        },
-    )
+    return AthenaClient(settings)
 
 
 # One left-to-right pass so a `--` inside a string is not a comment and a `;` inside a
@@ -118,10 +65,12 @@ _NOISE = re.compile(
 )
 
 # Whole-word hits anywhere in the query. `INTO` catches SELECT ... INTO, `UPDATE` catches
-# FOR UPDATE row locks, and a write after EXPLAIN is caught here too.
+# FOR UPDATE row locks, and Athena/Iceberg mutation & exfiltration verbs (`UNLOAD`, `MSCK`,
+# `OPTIMIZE`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `USE`) are blocked even after EXPLAIN.
 WRITE_WORDS = frozenset(
     "insert update delete merge drop create alter truncate grant revoke copy into "
-    "call do lock vacuum reindex cluster refresh comment set reset".split()
+    "call do lock vacuum reindex cluster refresh comment set reset "
+    "unload msck optimize prepare execute deallocate use".split()
 )
 
 
@@ -130,7 +79,7 @@ def read_query_problem(sql: str) -> str | None:
 
     Comments and quoted text are blanked first, so keywords inside a string literal or a
     quoted column name neither trip the check nor hide behind it. This is a screen, not a
-    parser: the READ ONLY transaction is what actually stops a write.
+    parser: the IAM policy and read-only workgroup are what actually stop a write.
     """
     bare = _NOISE.sub(" ", sql).strip().rstrip(";").strip()
     if not bare:
@@ -138,7 +87,7 @@ def read_query_problem(sql: str) -> str | None:
     if ";" in bare:
         return "Only one statement per call."
     words = re.findall(r"[a-z_]+", bare.lower())
-    if words[0] not in ALLOWED_FIRST_WORDS:
+    if not words or words[0] not in ALLOWED_FIRST_WORDS:
         return f"Only read queries are allowed (start with {', '.join(ALLOWED_FIRST_WORDS)})."
     hit = sorted(WRITE_WORDS.intersection(words))
     if hit:
@@ -158,47 +107,44 @@ def check_select(sql: str) -> str:
     return sql.strip().rstrip(";").strip()
 
 
-def error_message(error: SQLAlchemyError) -> str:
-    """Clean message plus SQLSTATE. The raw text can carry the DSN, so it only hits stderr."""
+def error_message(error: AthenaQueryError) -> str:
+    """Clean message plus Athena query execution id and state."""
     logger.error("query failed: %s", error)
-    orig = getattr(error, "orig", None)
-    state = getattr(orig, "pgcode", None) or "unknown"
-    first_line = str(orig or error).strip().splitlines()[0] if (orig or error) else ""
-    return f"Query failed (SQLSTATE {state}): {first_line}"
+    return str(error)
 
 
-def run_select(
-    sql: str, params: dict[str, Any] | None = None, max_rows: int | None = None
-) -> dict[str, Any]:
-    """Run one read query and return at most ``max_rows`` rows.
+def run_select(sql: str, max_rows: int | None = None) -> dict[str, Any]:
+    """Run one read query against Athena and return at most ``max_rows`` rows.
 
-    Asks for ``max_rows + 1`` so ``truncated`` is a fact rather than a guess.
+    Fetches up to ``max_rows + 1`` so ``truncated`` is a fact rather than a guess.
     """
     cleaned = check_select(sql)
     limit = min(max_rows or max_rows_ceiling(), max_rows_ceiling())
+    schemas = allowed_schemas()
+    database = schemas[0] if schemas else None
     started = time.perf_counter()
     try:
-        with get_engine().connect() as conn:
-            conn.execute(text("SET TRANSACTION READ ONLY"))
-            result = conn.execution_options(stream_results=True).execute(
-                text(cleaned), params or {}
-            )
-            columns = list(result.keys())
-            fetched = result.fetchmany(limit + 1)
-            conn.rollback()
-    except SQLAlchemyError as error:
+        result = get_client().query_rows(
+            cleaned, database=database, max_rows=limit, timeout_s=timeout_seconds()
+        )
+    except AthenaQueryError as error:
         raise RuntimeError(error_message(error)) from None
 
-    elapsed_ms = round((time.perf_counter() - started) * 1000)
-    rows = [[_jsonable(v) for v in row] for row in fetched[:limit]]
+    elapsed_ms = result.get("elapsed_ms", round((time.perf_counter() - started) * 1000))
+    rows = [[_jsonable(v) for v in row] for row in result["rows"][:limit]]
+    truncated = bool(result.get("truncated", len(result["rows"]) > limit))
     logger.info(
-        "rows=%d truncated=%s ms=%d", len(rows), len(fetched) > limit, elapsed_ms
+        "qid=%s rows=%d truncated=%s ms=%d",
+        result.get("query_execution_id"),
+        len(rows),
+        truncated,
+        elapsed_ms,
     )
     return {
-        "columns": columns,
+        "columns": result["columns"],
         "rows": rows,
         "row_count": len(rows),
-        "truncated": len(fetched) > limit,
+        "truncated": truncated,
         "elapsed_ms": elapsed_ms,
     }
 

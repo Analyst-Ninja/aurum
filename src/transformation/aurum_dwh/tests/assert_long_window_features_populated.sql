@@ -69,12 +69,12 @@ market_failures as (
         existed. The last 60 dates is comfortably inside any rewrite tail.
     #}
     select
-        null::text as symbol,
+        cast(null as varchar) as symbol,
         date,
         'int_market_daily' as model
     from {{ ref('int_market_daily') }}
     where
-        date >= (select max(date) from {{ ref('int_market_daily') }}) - 60
+        date >= date_add('day', -60, (select max(date) from {{ ref('int_market_daily') }}))
         and (
                market_breadth is null
             or market_log_ret is null

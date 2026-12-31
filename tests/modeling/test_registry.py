@@ -31,13 +31,8 @@ def booster():
 def _config():
     return ModelingConfig(
         source=SourceConfig(
-            db_schema="gold",
+            db_schema="aurum_gold",
             table="mart_training_set",
-            db_name="aurum",
-            host="HOST",
-            port="PORT",
-            username="AURUM_USERNAME",
-            password="AURUM_PASSWORD",
         ),
         target="fwd_ret_5d_excess",
     )

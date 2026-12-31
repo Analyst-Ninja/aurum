@@ -19,8 +19,10 @@
 {{
     config(
         materialized='incremental',
+        table_type='iceberg',
         unique_key='md5_hash',
-        incremental_strategy='delete+insert'
+        incremental_strategy='merge',
+        partitioned_by=['year(date)']
     )
 }}
 
@@ -61,8 +63,7 @@ base as (
         up. delete+insert on md5_hash then replaces exactly the re-read rows.
     #}
     and run_date >= (
-        select coalesce(max(run_date), '1900-01-01'::date)
-             - interval '{{ var("window_lookback_days") }} days'
+        select date_add('day', -{{ var("window_lookback_days") }}, coalesce(max(run_date), date '1900-01-01'))
         from {{ this }}
     )
     {% endif %}

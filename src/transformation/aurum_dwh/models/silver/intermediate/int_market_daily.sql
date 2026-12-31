@@ -22,8 +22,9 @@
 {{
     config(
         materialized='incremental',
+        table_type='iceberg',
         unique_key='date',
-        incremental_strategy='delete+insert'
+        incremental_strategy='merge'
     )
 }}
 
@@ -45,8 +46,7 @@ bars as (
         delete+insert rather than appended to.
     #}
     where date >= (
-        select coalesce(max(date), '1900-01-01'::date)
-             - interval '{{ var("window_lookback_days") }} days'
+        select date_add('day', -{{ var("window_lookback_days") }}, coalesce(max(date), date '1900-01-01'))
         from {{ this }}
     )
     {% endif %}
@@ -97,7 +97,7 @@ by_date as (
             has not listed yet - they contribute nothing rather than a zero.
         #}
         avg(log_ret)                                       as market_log_ret,
-        exp(avg(log_ret)) - 1                              as market_ret_1d,
+        exp(avg(log_ret)) - 1e0                            as market_ret_1d,
 
         {#
             Cross-sectional dispersion of the day. High dispersion days are the
@@ -111,8 +111,8 @@ by_date as (
             early history does not report a spuriously extreme breadth.
         #}
         avg(case
-                when ma_50_n = 50 and adj_close > ma_50 then 1.0
-                when ma_50_n = 50                       then 0.0
+                when ma_50_n = 50 and adj_close > ma_50 then 1e0
+                when ma_50_n = 50                       then 0e0
             end)                                           as market_breadth,
 
         count(*)                                           as universe_size,
@@ -138,12 +138,12 @@ final as (
             Cumulative log returns sum, so an N-day market return is a rolling
             sum of daily log returns exponentiated back to a simple return.
         #}
-        exp(sum(market_log_ret) over w_21) - 1             as market_ret_21d,
-        exp(sum(market_log_ret) over w_63) - 1             as market_ret_63d,
+        exp(sum(market_log_ret) over w_21) - 1e0             as market_ret_21d,
+        exp(sum(market_log_ret) over w_63) - 1e0             as market_ret_63d,
 
         -- Annualized, matching the vol convention in int_technicals_daily.
-        stddev_samp(market_log_ret) over w_21 * sqrt(252)  as market_vol_21d,
-        stddev_samp(market_log_ret) over w_63 * sqrt(252)  as market_vol_63d
+        stddev_samp(market_log_ret) over w_21 * sqrt(252e0)  as market_vol_21d,
+        stddev_samp(market_log_ret) over w_63 * sqrt(252e0)  as market_vol_63d
 
     from by_date
 
@@ -164,8 +164,7 @@ select * from final
     with NULLs - it did, for 98 dates, before this clause existed.
 #}
 where date >= (
-    select coalesce(max(date), '1900-01-01'::date)
-         - interval '{{ var("window_rewrite_days") }} days'
+    select date_add('day', -{{ var("window_rewrite_days") }}, coalesce(max(date), date '1900-01-01'))
     from {{ this }}
 )
 {% endif %}

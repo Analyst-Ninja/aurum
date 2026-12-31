@@ -24,9 +24,10 @@ FROM python:3.12-slim AS mcp
 COPY --from=ghcr.io/astral-sh/uv:0.10.10 /uv /uvx /bin/
 
 # The server speaks streamable-http here and has no auth of its own, so it binds loopback
-# (src/mcp/server.py refuses anything else); reach it through an SSM port-forward. Database
-# settings (HOST, PORT, AURUM_MCP_USERNAME, AURUM_MCP_PASSWORD, AURUM_MCP_SCHEMAS) arrive as
-# environment variables — .env is excluded from the image.
+# (src/mcp/server.py refuses anything else); reach it through an SSM port-forward. Athena,
+# Glue, and S3 settings (AWS_REGION, AURUM_LAKE_BUCKET, AURUM_MCP_WORKGROUP,
+# AURUM_MCP_STAGING_DIR, AURUM_GLUE_CATALOG, AURUM_MCP_SCHEMAS) arrive as environment
+# variables — .env is excluded from the image.
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     UV_LINK_MODE=copy \
@@ -99,7 +100,7 @@ COPY pyproject.toml uv.lock ./
 # dependency ships a wheel, and this layer only rebuilds when uv.lock moves.
 RUN uv sync --locked --no-build --group modeling --no-install-project
 
-# The second adds dbt, and it CANNOT use --no-build: dbt-core pulls
+# The second adds dbt (dbt-athena), and it CANNOT use --no-build: dbt-core pulls
 # dbt-core-experimental-parser, which publishes an sdist with no wheel. That is the whole
 # reason the dbt group is isolated from [project].dependencies (see pyproject.toml) — CI's
 # install path keeps --no-build; only the image relaxes it, and only for this group.

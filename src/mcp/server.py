@@ -49,13 +49,13 @@ def tool(fn: Callable[..., Any]) -> Callable[..., Any]:
 
 
 @tool
-def list_tables(schema: str = "gold") -> list[dict[str, Any]]:
+def list_tables(schema: str = "aurum_gold") -> list[dict[str, Any]]:
     """List tables in a schema with their description and column count."""
     return catalog.list_tables(schema)
 
 
 @tool
-def describe_table(table: str, schema: str = "gold") -> dict[str, Any]:
+def describe_table(table: str, schema: str = "aurum_gold") -> dict[str, Any]:
     """Columns (name, type, description) of one table. Looks it up live if not cached."""
     return catalog.describe(schema, table)
 
@@ -86,7 +86,7 @@ async def _decisions(version: str | None, asof: str | None, **view: Any) -> dict
     load_env()
     config = load_config(os.getenv("AURUM_INFERENCE_CONFIG", run.DEFAULT_CONFIG))
     result, meta = await run.decide_day(
-        db.get_async_engine(), config, version or "latest-narrow", asof
+        db.get_client(), config, version or "latest-narrow", asof
     )
     return run.to_payload(result, meta, **view)
 

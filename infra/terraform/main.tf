@@ -52,21 +52,26 @@ resource "aws_security_group" "tasks" {
   tags = { Name = "${var.project}-tasks" }
 }
 
-# RDS and EFS accept traffic from the task group and from nowhere else.
+# EFS (and legacy RDS when rds_enabled = true) accept traffic from the task group and nowhere else.
 resource "aws_security_group" "data" {
   name        = "${var.project}-data"
-  description = "RDS and EFS: reachable only from the ECS tasks security group"
+  description = "EFS and optional RDS: reachable only from the ECS tasks security group"
   vpc_id      = data.aws_vpc.default.id
 
-  # The MCP host (mcp_host.tf) joins the ECS tasks here. It is a list element rather than a
-  # standalone aws_vpc_security_group_ingress_rule: mixing inline and standalone rules on one
-  # group makes Terraform fight itself, removing whichever it does not manage.
-  ingress {
-    description     = "Postgres from ECS tasks and the MCP host"
-    from_port       = 5432
-    to_port         = 5432
-    protocol        = "tcp"
-    security_groups = concat([aws_security_group.tasks.id], aws_security_group.mcp[*].id)
+  # The MCP host (mcp_host.tf) joins the ECS tasks here when RDS is enabled. It is a list
+  # element rather than a standalone aws_vpc_security_group_ingress_rule: mixing inline and
+  # standalone rules on one group makes Terraform fight itself, removing whichever it does
+  # not manage.
+  dynamic "ingress" {
+    for_each = var.rds_enabled ? [1] : []
+
+    content {
+      description     = "Postgres from ECS tasks and the MCP host"
+      from_port       = 5432
+      to_port         = 5432
+      protocol        = "tcp"
+      security_groups = concat([aws_security_group.tasks.id], aws_security_group.mcp[*].id)
+    }
   }
 
   ingress {
@@ -77,14 +82,15 @@ resource "aws_security_group" "data" {
     security_groups = [aws_security_group.tasks.id]
   }
 
-  # Direct Postgres access from outside the VPC, for local psql/dbt/DBeaver sessions.
+  # Direct Postgres access from outside the VPC, for local psql/dbt/DBeaver sessions when
+  # rds_enabled = true.
   #
   # With the default 0.0.0.0/0 this database is reachable from the entire internet and the
   # master password is the only thing in front of it — Postgres on a public IP is scanned
   # continuously. Narrow this to a /32 when convenient, or move to a Tailscale subnet
   # router or an SSM port-forward and set db_publicly_accessible = false.
   dynamic "ingress" {
-    for_each = length(var.db_ingress_cidrs) > 0 ? [1] : []
+    for_each = var.rds_enabled && length(var.db_ingress_cidrs) > 0 ? [1] : []
 
     content {
       description = "Postgres from operator networks"
@@ -267,12 +273,14 @@ resource "aws_cloudwatch_log_group" "ecs" {
 # project does not use. Rotating means changing the tfvars value and re-applying.
 
 resource "aws_ssm_parameter" "db_username" {
+  count = var.rds_enabled ? 1 : 0
   name  = "/${var.project}/db_username"
   type  = "String"
   value = var.db_username
 }
 
 resource "aws_ssm_parameter" "db_password" {
+  count = var.rds_enabled ? 1 : 0
   name  = "/${var.project}/db_password"
   type  = "SecureString"
   value = var.db_password
@@ -323,11 +331,11 @@ data "aws_iam_policy_document" "execution_secrets" {
   statement {
     sid     = "ReadTaskSecrets"
     actions = ["ssm:GetParameters"]
-    resources = [
-      aws_ssm_parameter.db_username.arn,
-      aws_ssm_parameter.db_password.arn,
-      aws_ssm_parameter.sec_user_agent.arn,
-    ]
+    resources = concat(
+      aws_ssm_parameter.db_username[*].arn,
+      aws_ssm_parameter.db_password[*].arn,
+      [aws_ssm_parameter.sec_user_agent.arn],
+    )
   }
 
   # SecureString parameters are decrypted with the account's default SSM key.
@@ -430,6 +438,77 @@ data "aws_iam_policy_document" "task" {
     sid       = "PublishRunArtifacts"
     actions   = ["s3:PutObject"]
     resources = ["${aws_s3_bucket.artifacts.arn}/*"]
+  }
+
+  # Athena queries run strictly inside the aurum-pipeline workgroup.
+  statement {
+    sid = "AthenaPipelineWorkgroup"
+    actions = [
+      "athena:StartQueryExecution",
+      "athena:StopQueryExecution",
+      "athena:GetQueryExecution",
+      "athena:GetQueryResults",
+      "athena:GetWorkGroup",
+    ]
+    resources = [aws_athena_workgroup.pipeline.arn]
+  }
+
+  # Glue catalog reads and writes scoped to the account catalog and the four aurum_*
+  # databases (landing, bronze, silver, gold) plus their tables.
+  statement {
+    sid = "GlueCatalogPipeline"
+    actions = [
+      "glue:GetDatabase",
+      "glue:GetDatabases",
+      "glue:CreateDatabase",
+      "glue:UpdateDatabase",
+      "glue:GetTable",
+      "glue:GetTables",
+      "glue:GetTableVersions",
+      "glue:CreateTable",
+      "glue:UpdateTable",
+      "glue:DeleteTable",
+      "glue:GetPartition",
+      "glue:GetPartitions",
+      "glue:BatchGetPartition",
+      "glue:BatchCreatePartition",
+      "glue:BatchDeletePartition",
+      "glue:UpdatePartition",
+    ]
+    resources = [
+      "arn:aws:glue:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:catalog",
+      aws_glue_catalog_database.landing.arn,
+      "arn:aws:glue:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:table/${aws_glue_catalog_database.landing.name}/*",
+      aws_glue_catalog_database.bronze.arn,
+      "arn:aws:glue:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:table/${aws_glue_catalog_database.bronze.name}/*",
+      aws_glue_catalog_database.silver.arn,
+      "arn:aws:glue:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:table/${aws_glue_catalog_database.silver.name}/*",
+      aws_glue_catalog_database.gold.arn,
+      "arn:aws:glue:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:table/${aws_glue_catalog_database.gold.name}/*",
+    ]
+  }
+
+  # Full read/write access on the S3 data lake bucket (landing, warehouse, results, unload).
+  statement {
+    sid = "ListLakeBucket"
+    actions = [
+      "s3:ListBucket",
+      "s3:GetBucketLocation",
+      "s3:ListBucketMultipartUploads",
+    ]
+    resources = [aws_s3_bucket.lake.arn]
+  }
+
+  statement {
+    sid = "ReadWriteLakeObjects"
+    actions = [
+      "s3:GetObject",
+      "s3:PutObject",
+      "s3:DeleteObject",
+      "s3:AbortMultipartUpload",
+      "s3:ListMultipartUploadParts",
+    ]
+    resources = ["${aws_s3_bucket.lake.arn}/*"]
   }
 }
 

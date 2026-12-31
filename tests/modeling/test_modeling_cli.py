@@ -219,7 +219,7 @@ def test_prepare_records_the_filters_it_applied(config, panel, loaded, monkeypat
 
     _, matrix, features, preprocess, raw_target = cli._prepare(config)
 
-    assert preprocess["source_table"] == "gold.mart_training_set"
+    assert preprocess["source_table"] == "aurum_gold.mart_training_set"
     assert preprocess["rows_in"] == len(panel)
     assert [f["name"] for f in preprocess["filters"]] == [
         "null_target",

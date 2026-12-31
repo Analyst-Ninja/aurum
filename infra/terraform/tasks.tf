@@ -15,22 +15,37 @@ locals {
   # Common to every task. AURUM_GIT_SHA matters more than it looks: the image carries no
   # .git, so without it the model registry stamps every version `{date}-unknown` and two
   # runs on the same day overwrite each other.
-  environment = [
-    { name = "HOST", value = aws_db_instance.aurum.address },
-    { name = "PORT", value = "5432" },
-    { name = "AURUM_GIT_SHA", value = var.image_tag },
-    { name = "AURUM_ARTIFACTS_BUCKET", value = aws_s3_bucket.artifacts.bucket },
-  ]
+  environment = concat(
+    [
+      { name = "AWS_REGION", value = var.region },
+      { name = "AURUM_LAKE_BUCKET", value = aws_s3_bucket.lake.bucket },
+      { name = "AURUM_ATHENA_WORKGROUP", value = aws_athena_workgroup.pipeline.name },
+      { name = "AURUM_ATHENA_STAGING_DIR", value = "s3://${aws_s3_bucket.lake.bucket}/athena-results/pipeline/" },
+      { name = "AURUM_GLUE_CATALOG", value = "awsdatacatalog" },
+      { name = "AURUM_ATHENA_DB_LANDING", value = aws_glue_catalog_database.landing.name },
+      { name = "AURUM_ATHENA_DB_BRONZE", value = aws_glue_catalog_database.bronze.name },
+      { name = "AURUM_ATHENA_DB_SILVER", value = aws_glue_catalog_database.silver.name },
+      { name = "AURUM_ATHENA_DB_GOLD", value = aws_glue_catalog_database.gold.name },
+      { name = "AURUM_GIT_SHA", value = var.image_tag },
+      { name = "AURUM_ARTIFACTS_BUCKET", value = aws_s3_bucket.artifacts.bucket },
+    ],
+    flatten([
+      for db in aws_db_instance.aurum : [
+        { name = "HOST", value = db.address },
+        { name = "PORT", value = "5432" },
+      ]
+    ]),
+  )
 
   # SEC_USER_AGENT is not EDGAR-only. src/ingestion/datasources/api/yahoo/ohlcv.py calls
   # get_sec_user_agent() in its constructor, because the S&P 500 universe is scraped from
   # Wikipedia — which, like SEC, refuses anonymous traffic. Scoping this to the EDGAR task
   # made the market feed die before it read a single row. Every task gets it.
-  secrets = [
-    { name = "AURUM_USERNAME", valueFrom = aws_ssm_parameter.db_username.arn },
-    { name = "AURUM_PASSWORD", valueFrom = aws_ssm_parameter.db_password.arn },
-    { name = "SEC_USER_AGENT", valueFrom = aws_ssm_parameter.sec_user_agent.arn },
-  ]
+  secrets = concat(
+    [for p in aws_ssm_parameter.db_username : { name = "AURUM_USERNAME", valueFrom = p.arn }],
+    [for p in aws_ssm_parameter.db_password : { name = "AURUM_PASSWORD", valueFrom = p.arn }],
+    [{ name = "SEC_USER_AGENT", valueFrom = aws_ssm_parameter.sec_user_agent.arn }],
+  )
 
   # Modelling configs ship in the image. select-features writes the generated
   # <config>_narrow.yaml *beside* the base config and the seed to the path in
@@ -222,12 +237,12 @@ resource "aws_ecs_task_definition" "ingest_edgar" {
 }
 
 # Runs after EVERY ingest — every weeknight behind the market feeds, and again on the 1st
-# and 15th behind EDGAR. gold.mart_features is only as fresh as the last build and
+# and 15th behind EDGAR. aurum_gold.mart_features is only as fresh as the last build and
 # everything downstream reads it, so this rides the ingest state machines rather than
 # sitting in front of the monthly training run.
 #
 # Seed first, then build: three seeds feed models downstream, and mart_feature_summary reads
-# the seeded Postgres table rather than the CSV.
+# the seeded Iceberg table rather than the CSV.
 resource "aws_ecs_task_definition" "dbt" {
   family                   = "${var.project}-dbt"
   requires_compatibilities = ["FARGATE"]
@@ -285,7 +300,7 @@ resource "aws_ecs_task_definition" "dbt" {
 # describes: train on every feature, evaluate, rank features with SHAP, push the ranking into
 # the warehouse, retrain narrowed, evaluate, compare the two on the holdout, backtest.
 #
-# It reads gold.mart_features, which the 06:00 EDGAR leg rebuilt that same morning
+# It reads aurum_gold.mart_features, which the 06:00 EDGAR leg rebuilt that same morning
 # (aws-deployment-plan.md §2.1).
 #
 # The comparison is the point. Feature selection is a hypothesis, not an improvement — the
@@ -301,7 +316,7 @@ resource "aws_ecs_task_definition" "dbt" {
 # 8 vCPU / 32 GB. LightGBM's histogram build is threaded, so the fit scales with cores and
 # this is the one task in the deployment where more vCPU actually buys wall time — the
 # ingest tasks are network-bound on Yahoo and SEC, and the dbt task is a thin client whose
-# work happens inside Postgres.
+# work happens inside Athena.
 #
 # Memory was 16 GB, chosen because 8 GB was OOM-killed with exit 137
 # (docs/operations/training-container.md §5). Doubled alongside the cores: TreeSHAP over a

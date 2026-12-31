@@ -12,7 +12,7 @@ select column_name
 from information_schema.columns
 where table_schema = '{{ relation.schema }}'
   and table_name = '{{ relation.identifier }}'
-  and (column_name like 'fwd\_ret%' or column_name like 'label%')
+  and (column_name like 'fwd\_ret%' escape '\' or column_name like 'label%')
   and column_name not in (
       'fwd_ret_5d',
       'fwd_ret_21d',

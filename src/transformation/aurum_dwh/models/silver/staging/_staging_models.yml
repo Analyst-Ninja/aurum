@@ -39,8 +39,8 @@ models:
           - dbt_expectations.expect_column_values_to_be_between:
               arguments:
                 # History floor in the feed config is 2000-01-01.
-                min_value: "'1990-01-01'::date"
-                max_value: "current_date + 1"
+                min_value: "date '1990-01-01'"
+                max_value: "date_add('day', 1, current_date)"
 
       - name: adj_open
         description: Opening price on the split/dividend-adjusted basis.
@@ -187,8 +187,8 @@ models:
                 # Landed data starts at FY 2007. Statements carry forward-dated
                 # periods for filings covering a period that has not closed, so
                 # the ceiling is generous rather than current_date.
-                min_value: "'1990-01-01'::date"
-                max_value: "current_date + interval '2 years'"
+                min_value: "date '1990-01-01'"
+                max_value: "date_add('year', 2, current_date)"
 
       - name: concept
         description: Raw XBRL concept as filed.

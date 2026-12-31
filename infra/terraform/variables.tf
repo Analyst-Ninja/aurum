@@ -10,15 +10,22 @@ variable "project" {
   default     = "aurum"
 }
 
+variable "rds_enabled" {
+  description = "Provision the legacy RDS PostgreSQL instance, SSM DB credentials, and port 5432 security group rules. Defaults to false after migrating to Amazon Athena + Apache Iceberg; set true temporarily for staged cutover or rollback."
+  type        = bool
+  default     = false
+}
+
 variable "db_username" {
-  description = "RDS master username. The application connects as this user; a least-privilege role is follow-up work."
+  description = "RDS master username (used only when rds_enabled = true)."
   type        = string
   default     = "aurum"
 }
 
 variable "db_password" {
-  description = "RDS master password. Written to SSM as a SecureString and never committed — set it in terraform.tfvars, which is gitignored."
+  description = "RDS master password (used only when rds_enabled = true). Written to SSM as a SecureString and never committed — set it in terraform.tfvars, which is gitignored."
   type        = string
+  default     = ""
   sensitive   = true
 }
 
@@ -81,9 +88,15 @@ variable "alert_email" {
 }
 
 variable "monthly_budget_usd" {
-  description = "AWS Budgets ceiling, alerting at 80% actual and 100% forecasted. Defaults to 150, not the 20 the original plan carried: that ceiling was abandoned on 2026-09-06 when RDS moved to db.m7g.large, and a budget below steady-state cost alerts every month and gets ignored."
+  description = "AWS Budgets ceiling, alerting at 80% actual and 100% forecasted. Defaults to 25 USD for the Athena + Iceberg stack (~$13-$16/mo steady state with the t3.micro MCP host). Raise (e.g. 150) while rds_enabled = true."
   type        = number
-  default     = 150
+  default     = 25
+}
+
+variable "lake_athena_results_retention_days" {
+  description = "Retention period in days for query result files under athena-results/ in the S3 data lake bucket."
+  type        = number
+  default     = 7
 }
 
 variable "artifact_retention_days" {
@@ -117,25 +130,26 @@ variable "mcp_image_tag" {
 }
 
 variable "mcp_username" {
-  description = "Postgres role the MCP server connects as. Created by hand with infra/sql/mcp_readonly_role.sql; read-only, SELECT on gold only."
+  description = "Legacy Postgres role the MCP server connects as (used only when rds_enabled = true)."
   type        = string
   default     = "aurum_mcp_ro"
 }
 
 variable "mcp_password" {
-  description = "Password of the read-only MCP role. Must equal the one given to infra/sql/mcp_readonly_role.sql (`-v pw=...`). Written to SSM as a SecureString and never committed — set it in terraform.tfvars, which is gitignored."
+  description = "Password of the legacy read-only Postgres MCP role (used only when rds_enabled = true). Written to SSM as a SecureString and never committed — set it in terraform.tfvars, which is gitignored."
   type        = string
+  default     = ""
   sensitive   = true
 }
 
 variable "mcp_schemas" {
-  description = "Comma-separated schemas the MCP catalog tools may list. run_query is NOT bound by this — the Postgres role is the real boundary, and it grants gold and silver (infra/sql/mcp_readonly_role.sql). Keep the two in step."
+  description = "Comma-separated Glue/Athena databases the MCP catalog tools may list and query. Enforced at IAM level on the aurum-mcp role (aurum_gold and aurum_silver read-only; aurum_landing and aurum_bronze denied)."
   type        = string
-  default     = "gold,silver"
+  default     = "aurum_gold,aurum_silver"
 }
 
 variable "allow_destroy" {
-  description = "Teardown switch. false (default) keeps RDS deletion protection on and refuses to delete a non-empty ECR repo or artifacts bucket. terraform-destroy.yml sets it true, applies, then destroys."
+  description = "Teardown switch. false (default) keeps RDS deletion protection on (when rds_enabled = true) and refuses to delete non-empty ECR/S3 buckets or Athena workgroups. terraform-destroy.yml sets it true, applies, then destroys."
   type        = bool
   default     = false
 }

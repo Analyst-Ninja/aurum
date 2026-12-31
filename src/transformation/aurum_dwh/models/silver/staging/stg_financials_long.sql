@@ -20,8 +20,9 @@
 {{
     config(
         materialized='incremental',
+        table_type='iceberg',
         unique_key=['symbol', 'statement', 'period_type', 'fiscal_period_end', 'concept'],
-        incremental_strategy='delete+insert'
+        incremental_strategy='merge'
     )
 }}
 
@@ -47,8 +48,8 @@ unioned as (
 
     select
         symbol,
-        '{{ statement }}'::text     as statement,
-        '{{ period_type }}'::text   as period_type,
+        cast('{{ statement }}' as varchar)    as statement,
+        cast('{{ period_type }}' as varchar)  as period_type,
 
         -- Raw label kept verbatim. The parse below is the fragile step; when it
         -- is wrong this column is the only way to see what it was wrong about.
@@ -77,8 +78,7 @@ unioned as (
         window touched, which is what makes the dedupe below hold across runs.
     #}
     where run_date >= (
-        select coalesce(max(run_date), '1900-01-01'::date)
-             - interval '{{ var("window_lookback_days") }} days'
+        select date_add('day', -{{ var("window_lookback_days") }}, coalesce(max(run_date), date '1900-01-01'))
         from {{ this }}
     )
     {% endif %}
@@ -110,11 +110,11 @@ parsed as (
     #}
     select
         *,
-        substring(period_label from '([0-9]{4})\s*$')::int   as fiscal_year,
+        try_cast(nullif(regexp_extract(period_label, '([0-9]{4})\s*$', 1), '') as integer) as fiscal_year,
         case
             when period_type = 'quarterly'
-                then substring(period_label from '^\s*Q([1-4])')::int
-        end                                                  as fiscal_quarter
+                then try_cast(nullif(regexp_extract(period_label, '^\s*Q([1-4])', 1), '') as integer)
+        end                                                                                as fiscal_quarter
     from unioned
 
 ),
@@ -129,11 +129,10 @@ dated as (
                 month, plus a month, minus a day. Avoids hardcoding 31/30.
             #}
             when period_type = 'quarterly' and fiscal_year is not null and fiscal_quarter is not null
-                then (make_date(fiscal_year, fiscal_quarter * 3, 1)
-                      + interval '1 month' - interval '1 day')::date
+                then date_add('day', -1, date_add('month', 1, from_iso8601_date(format('%04d-%02d-01', fiscal_year, fiscal_quarter * 3))))
 
             when period_type = 'annual' and fiscal_year is not null
-                then make_date(fiscal_year, 12, 31)
+                then from_iso8601_date(format('%04d-12-31', fiscal_year))
         end as fiscal_period_end
     from parsed
 

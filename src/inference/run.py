@@ -2,12 +2,13 @@
 
 One path for the CLI and the MCP tools. Reads ``mart_features`` for a single date — a few
 hundred rows — rather than the cached multi-million-row training panel, so it fits on the
-small EC2 host. Writes nothing to the database; decisions are emitted, never traded.
+small EC2 host. Writes nothing to the warehouse; decisions are emitted, never traded.
 
-Everything that waits on the network is awaited: the S3 lookup (aiobotocore) and the
-Postgres read (asyncpg) run together, so a call costs the slower of the two rather than
-their sum. Feature building and LightGBM scoring are CPU work with no async library, so
-they run in a worker thread and never hold the event loop.
+Everything that waits on the network overlaps: the S3 lookup (aiobotocore) and the
+Athena read (boto3 inside ``asyncio.to_thread``) run together via ``asyncio.gather``,
+so a call costs the slower of the two rather than their sum. Feature building and LightGBM
+scoring are CPU work with no async library, so they run in a worker thread and never hold
+the event loop.
 """
 
 import asyncio
@@ -22,16 +23,13 @@ from typing import Any
 
 import pandas as pd
 import pyarrow as pa
-from sqlalchemy import text
-from sqlalchemy.engine import URL
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from src.inference import decide as decisions
 from src.inference.resolve import DEFAULT_VERSION, resolve_run
 from src.modeling.config import ModelingConfig, load_config
-from src.modeling.data.loader import _validate_identifier, build_panel_query
+from src.modeling.data.loader import build_panel_query
 from src.modeling.models.registry import load_run
-from src.utils.env import load_env
+from src.utils.athena import AthenaClient, AthenaSettings, validate_identifier
 
 logger = logging.getLogger(__name__)
 
@@ -57,30 +55,16 @@ def check_fresh(asof: pd.Timestamp, today: date | None = None) -> None:
         )
 
 
-def make_engine(source) -> AsyncEngine:
-    """Async engine from the config's env var names (the CLI path; MCP brings its own)."""
-    load_env()
-    url = URL.create(
-        "postgresql+asyncpg",
-        username=os.getenv(source.username),
-        password=os.getenv(source.password),
-        host=os.getenv(source.host),
-        port=int(os.getenv(source.port, "5432")),
-        database=source.db_name,
+def make_client(source) -> AthenaClient:
+    """Athena client from the config's env var names (the CLI path; MCP brings its own)."""
+    settings = AthenaSettings.from_env(
+        region_env=source.region_env,
+        workgroup_env=source.workgroup_env,
+        staging_dir_env=source.staging_dir_env,
+        catalog_env=source.catalog_env,
+        lake_bucket_env=source.lake_bucket_env,
     )
-    return create_async_engine(url, pool_size=1)
-
-
-async def _declared_types(engine: AsyncEngine, schema: str, table: str) -> dict[str, str]:
-    query = text(
-        "select column_name, data_type from information_schema.columns "
-        "where table_schema = :schema and table_name = :table order by ordinal_position"
-    )
-    async with engine.connect() as connection:
-        rows = (await connection.execute(query, {"schema": schema, "table": table})).all()
-    if not rows:
-        raise ValueError(f"{schema}.{table} does not exist")
-    return dict(rows)
+    return AthenaClient(settings)
 
 
 def _typed(rows: list, columns: list[str], schema: pa.Schema) -> pd.DataFrame:
@@ -99,22 +83,37 @@ def _typed(rows: list, columns: list[str], schema: pa.Schema) -> pd.DataFrame:
     return frame
 
 
-async def load_day(engine: AsyncEngine, config: ModelingConfig, asof: str | None = None) -> pd.DataFrame:
-    """Feature rows for the last date on or before ``asof`` (default: the newest)."""
-    schema = _validate_identifier(config.source.db_schema)
-    table = _validate_identifier(config.source.predict_table)
-    qualified = f'"{schema}"."{table}"'
-    query, arrow_schema = build_panel_query(await _declared_types(engine, schema, table), qualified)
+async def load_day(
+    client: AthenaClient, config: ModelingConfig, asof: str | None = None
+) -> pd.DataFrame:
+    """Feature rows for the last date on or before ``asof`` (default: the newest).
 
-    # asyncpg binds a date, not a string; fromisoformat also rejects a malformed --asof here.
-    bound = {} if asof is None else {"asof": date.fromisoformat(asof)}
-    limit = "" if asof is None else ' and "date" <= cast(:asof as date)'
-    sql = text(f'{query} where "date" = (select max("date") from {qualified} where true{limit})')
-    async with engine.connect() as connection:
-        result = await connection.execute(sql, bound)
-        frame = _typed(result.fetchall(), list(result.keys()), arrow_schema)
+    Uses ``query_rows`` rather than ``UNLOAD`` so a single-day read (~503 rows) stays
+    compatible with the read-only ``aurum-mcp-readonly`` workgroup.
+    """
+    schema = validate_identifier(config.source.db_schema)
+    table = validate_identifier(config.source.predict_table)
+    qualified = f'"{schema}"."{table}"'
+    # fromisoformat also rejects a malformed --asof before touching Athena.
+    parsed_asof = None if asof is None else date.fromisoformat(asof)
+
+    declared = await asyncio.to_thread(client.read_declared_types, schema, table)
+    query, arrow_schema = build_panel_query(declared, qualified)
+
+    limit = (
+        ""
+        if parsed_asof is None
+        else f" WHERE \"date\" <= DATE '{parsed_asof.isoformat()}'"
+    )
+    sql = f'{query} WHERE "date" = (SELECT MAX("date") FROM {qualified}{limit})'
+    result = await asyncio.to_thread(
+        client.query_rows, sql, database=schema, max_rows=MAX_ROWS
+    )
+    frame = _typed(result["rows"], result["columns"], arrow_schema)
     if frame.empty:
-        raise ValueError(f"{qualified} has no rows" + (f" on or before {asof}" if asof else ""))
+        raise ValueError(
+            f"{qualified} has no rows" + (f" on or before {asof}" if asof else "")
+        )
     return frame
 
 
@@ -142,7 +141,9 @@ def _holdout_caveat(directory: Path) -> str:
 async def _prepare(config: ModelingConfig, version: str) -> tuple[Path, Any, dict[str, Any]]:
     """Resolve the run (S3 or disk) and load the booster."""
     directory = await resolve_run(config.output_dir, version, config.export)
-    booster, manifest = await asyncio.to_thread(_load_run_cached, str(directory.parent), directory.name)
+    booster, manifest = await asyncio.to_thread(
+        _load_run_cached, str(directory.parent), directory.name
+    )
     return directory, booster, manifest
 
 
@@ -175,14 +176,14 @@ def _timeout() -> float:
 
 
 async def decide_day(
-    engine: AsyncEngine,
+    client: AthenaClient,
     config: ModelingConfig,
     version: str = DEFAULT_VERSION,
     asof: str | None = None,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """Decisions for one date, plus the metadata a reader needs to trust them.
 
-    The run lookup and the database read are independent, so they are awaited together.
+    The run lookup and the Athena read are independent, so they are awaited together.
     On timeout the caller gets an error at once; a scoring thread already started cannot
     be cancelled and finishes in the background, which `_SCORING` keeps to one at a time.
     """
@@ -190,7 +191,7 @@ async def decide_day(
     try:
         async with asyncio.timeout(seconds):
             (directory, booster, manifest), frame = await asyncio.gather(
-                _prepare(config, version), load_day(engine, config, asof)
+                _prepare(config, version), load_day(client, config, asof)
             )
             return await asyncio.to_thread(
                 _finish, directory, booster, manifest, frame, config, asof is None
@@ -242,11 +243,8 @@ def write_decisions(result: pd.DataFrame, meta: dict[str, Any], out_dir: Path) -
 
 async def arun_decide(config_path: str, version: str, asof: str | None, out_dir: Path) -> Path:
     config = load_config(config_path)
-    engine = make_engine(config.source)
-    try:
-        result, meta = await decide_day(engine, config, version, asof)
-    finally:
-        await engine.dispose()
+    client = make_client(config.source)
+    result, meta = await decide_day(client, config, version, asof)
 
     path = await asyncio.to_thread(write_decisions, result, meta, out_dir)
     print(f"{meta['version']}  as of {meta['asof']}  ({meta['universe']} symbols)")

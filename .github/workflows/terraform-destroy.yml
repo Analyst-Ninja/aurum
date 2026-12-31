@@ -1,10 +1,11 @@
 name: Terraform destroy
 
-# Tears down the whole main stack (RDS, ECS, Step Functions, EFS, ECR, artifacts bucket,
-# MCP host). The state bucket and the OIDC role live outside it and survive, so `Terraform`
-# can rebuild everything afterwards.
+# Tears down the whole main stack (S3 data lake, Glue DBs, Athena workgroups, ECS,
+# Step Functions, EFS, ECR, artifacts bucket, MCP host, and legacy RDS when enabled).
+# The state bucket and the OIDC role live outside it and survive, so `Terraform` can
+# rebuild everything afterwards.
 #
-# RDS data is lost unless `final_snapshot` names a snapshot to keep.
+# When rds_enabled = true, RDS data is lost unless `final_snapshot` names a snapshot to keep.
 on:
   workflow_dispatch:
     inputs:
@@ -61,6 +62,7 @@ jobs:
         run: scripts/deploy.sh destroy
         env:
           FINAL_SNAPSHOT: ${{ inputs.final_snapshot }}
+          # DB passwords are optional while TF_VAR_rds_enabled defaults to false.
           TF_VAR_db_password: ${{ secrets.TF_VAR_DB_PASSWORD }}
           TF_VAR_sec_user_agent: ${{ secrets.TF_VAR_SEC_USER_AGENT }}
           TF_VAR_alert_email: ${{ secrets.TF_VAR_ALERT_EMAIL }}

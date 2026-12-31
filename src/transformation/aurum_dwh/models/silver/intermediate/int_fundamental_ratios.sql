@@ -26,7 +26,8 @@
 
 {{
     config(
-        materialized='table'
+        materialized='table',
+        table_type='iceberg'
     )
 }}
 
@@ -101,9 +102,9 @@ growth as (
         #}
         case
             when period_type = 'quarterly'
-             and (fiscal_period_end - prev_1_period_end) between 60 and 120
+             and date_diff('day', prev_1_period_end, fiscal_period_end) between 60 and 120
                 then (curr_{{ prefix }} - prev_1_{{ prefix }})
-                     / nullif(abs(prev_1_{{ prefix }}), 0)
+                     / nullif(abs(prev_1_{{ prefix }}), 0e0)
         end as {{ prefix }}_growth_qoq,
 
         {#
@@ -116,13 +117,13 @@ growth as (
         #}
         case
             when period_type = 'quarterly'
-             and (fiscal_period_end - prev_4_period_end) between 300 and 430
+             and date_diff('day', prev_4_period_end, fiscal_period_end) between 300 and 430
                 then (curr_{{ prefix }} - prev_4_{{ prefix }})
-                     / nullif(abs(prev_4_{{ prefix }}), 0)
+                     / nullif(abs(prev_4_{{ prefix }}), 0e0)
             when period_type = 'annual'
-             and (fiscal_period_end - prev_1_period_end) between 300 and 430
+             and date_diff('day', prev_1_period_end, fiscal_period_end) between 300 and 430
                 then (curr_{{ prefix }} - prev_1_{{ prefix }})
-                     / nullif(abs(prev_1_{{ prefix }}), 0)
+                     / nullif(abs(prev_1_{{ prefix }}), 0e0)
         end as {{ prefix }}_growth_yoy{{ "," if not loop.last }}
         {% endfor %}
 
@@ -145,9 +146,9 @@ final as (
         -- seasonal quarter cannot masquerade as a margin change.
         -- ---------------------------------------------------------------
 
-        w.gross_profit_ttm     / nullif(w.revenue_ttm, 0)      as gross_margin,
-        w.operating_income_ttm / nullif(w.revenue_ttm, 0)      as operating_margin,
-        w.net_income_ttm       / nullif(w.revenue_ttm, 0)      as net_margin,
+        w.gross_profit_ttm     / nullif(w.revenue_ttm, 0e0)    as gross_margin,
+        w.operating_income_ttm / nullif(w.revenue_ttm, 0e0)    as operating_margin,
+        w.net_income_ttm       / nullif(w.revenue_ttm, 0e0)    as net_margin,
 
         {#
             Point-in-time equity and assets against twelve months of earnings.
@@ -155,8 +156,8 @@ final as (
             needs a fifth balance-sheet lag for a second-order correction and
             only buys extra NULLs at the start of each symbol history.
         #}
-        w.net_income_ttm       / nullif(w.total_equity, 0)     as roe,
-        w.net_income_ttm       / nullif(w.total_assets, 0)     as roa,
+        w.net_income_ttm       / nullif(w.total_equity, 0e0)   as roe,
+        w.net_income_ttm       / nullif(w.total_assets, 0e0)   as roa,
 
         {#
             ROIC = NOPAT / invested capital.
@@ -164,31 +165,33 @@ final as (
             The effective tax rate is derived per period and clamped to
             [0, 0.60]: loss-making periods imply negative or absurd rates, and
             an unclamped rate turns a tax benefit into a bogus earnings boost.
-            Falls back to the 21% US statutory rate.
+            Falls back to the 21% US statutory rate. In Trino, greatest() and
+            least() propagate NULLs so coalesce(..., 0.21e0) fires properly
+            when tax_expense_ttm or pretax_income_ttm is NULL/zero.
 
             Invested capital = equity + total debt - cash. Excess cash is not
             capital the operating business is earning a return on.
         #}
         (w.operating_income_ttm
-            * (1 - coalesce(
-                    least(greatest(w.tax_expense_ttm / nullif(w.pretax_income_ttm, 0), 0), 0.60),
-                    0.21)))
-            / nullif(w.total_equity + w.total_debt - coalesce(w.cash_and_equivalents, 0), 0)
+            * (1e0 - coalesce(
+                    least(greatest(w.tax_expense_ttm / nullif(w.pretax_income_ttm, 0e0), 0e0), 0.60e0),
+                    0.21e0)))
+            / nullif(w.total_equity + w.total_debt - coalesce(w.cash_and_equivalents, 0e0), 0e0)
                                                                as roic,
 
         -- ---------------------------------------------------------------
         -- Leverage and balance-sheet health.
         -- ---------------------------------------------------------------
 
-        w.total_debt     / nullif(w.total_equity, 0)           as debt_to_equity,
-        w.current_assets / nullif(w.current_liabilities, 0)    as current_ratio,
+        w.total_debt     / nullif(w.total_equity, 0e0)         as debt_to_equity,
+        w.current_assets / nullif(w.current_liabilities, 0e0)  as current_ratio,
 
         {#
             abs() on interest expense: filers tag it both ways round, and a
             negative denominator would invert the meaning of "coverage".
         #}
         w.operating_income_ttm
-            / nullif(abs(w.interest_expense_ttm), 0)           as interest_coverage,
+            / nullif(abs(w.interest_expense_ttm), 0e0)         as interest_coverage,
 
         {#
             Net debt nets out short-term investments as well as cash - both are
@@ -196,9 +199,9 @@ final as (
             balance sheet) is meaningful and kept as a negative ratio.
         #}
         (w.total_debt
-            - coalesce(w.cash_and_equivalents, 0)
-            - coalesce(w.short_term_investments, 0))
-            / nullif(w.ebitda_ttm, 0)                          as net_debt_to_ebitda,
+            - coalesce(w.cash_and_equivalents, 0e0)
+            - coalesce(w.short_term_investments, 0e0))
+            / nullif(w.ebitda_ttm, 0e0)                        as net_debt_to_ebitda,
 
         -- ---------------------------------------------------------------
         -- Quality. The block most often skipped, and the one carrying the most
@@ -211,18 +214,18 @@ final as (
             accruals predict underperformance.
         #}
         (w.net_income_ttm - w.operating_cash_flow_ttm)
-            / nullif(w.total_assets, 0)                        as accruals,
+            / nullif(w.total_assets, 0e0)                      as accruals,
 
         w.operating_cash_flow_ttm
-            / nullif(abs(w.net_income_ttm), 0)                 as ocf_to_net_income,
+            / nullif(abs(w.net_income_ttm), 0e0)               as ocf_to_net_income,
 
-        w.revenue_ttm / nullif(w.total_assets, 0)              as asset_turnover,
+        w.revenue_ttm / nullif(w.total_assets, 0e0)            as asset_turnover,
 
         {#
             capex_ttm is negative (cash outflow), so it is negated to express
             intensity as a positive fraction of revenue.
         #}
-        (-w.capex_ttm) / nullif(w.revenue_ttm, 0)              as capex_to_revenue,
+        (-w.capex_ttm) / nullif(w.revenue_ttm, 0e0)            as capex_to_revenue,
 
         {#
             FCF on a TTM basis, built from the two TTM legs rather than by

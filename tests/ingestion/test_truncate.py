@@ -96,8 +96,53 @@ def test_rejects_a_non_postgres_output(monkeypatch):
     recorder = []
     _patch(monkeypatch, _config(type="s3"), recorder)
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="not athena or postgres"):
         truncate.truncate_landing_table("cfg.yaml")
+
+
+def test_dispatches_athena_output_to_athena_datasource(monkeypatch):
+    calls = []
+    config = {
+        "output_datasource": {
+            "type": "athena",
+            "database": "aurum_landing",
+            "s3_prefix": "landing",
+            "table": "income_stmts_quarterly",
+        }
+    }
+    monkeypatch.setattr(truncate, "read_config", lambda _path: config)
+    monkeypatch.setattr(truncate, "check_freshness", lambda _cfg, _rd: (True, 12, 10))
+
+    def _fake_truncate(self):
+        calls.append(self.config["table"])
+        return "aurum_landing.income_stmts_quarterly"
+
+    monkeypatch.setattr(truncate.AthenaDataSource, "truncate", _fake_truncate)
+
+    result = truncate.truncate_landing_table("cfg.yaml", "2026-09-15")
+    assert result == "aurum_landing.income_stmts_quarterly"
+    assert calls == ["income_stmts_quarterly"]
+
+
+def test_athena_truncate_skipped_when_fresh(monkeypatch):
+    config = {
+        "min_refresh_gap_days": 10,
+        "output_datasource": {
+            "type": "athena",
+            "database": "aurum_landing",
+            "s3_prefix": "landing",
+            "table": "income_stmts_quarterly",
+        },
+    }
+    monkeypatch.setattr(truncate, "read_config", lambda _path: config)
+    monkeypatch.setattr(truncate, "check_freshness", lambda _cfg, _rd: (False, 4, 10))
+
+    def _fail(self):
+        raise AssertionError("must not truncate when data is still fresh")
+
+    monkeypatch.setattr(truncate.AthenaDataSource, "truncate", _fail)
+
+    assert truncate.truncate_landing_table("cfg.yaml", "2026-09-05") is None
 
 
 def test_main_exits_one_when_the_truncate_fails(monkeypatch):

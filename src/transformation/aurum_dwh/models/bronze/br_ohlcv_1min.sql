@@ -15,8 +15,10 @@
 {{
     config(
         materialized='incremental',
+        table_type='iceberg',
         unique_key='md5_hash',
-        incremental_strategy='delete+insert'
+        incremental_strategy='merge',
+        partitioned_by=['month(datetime)']
     )
 }}
 
@@ -33,9 +35,8 @@ source as (
         replaces that whole window, which keeps the model idempotent when a
         backfill re-lands old run dates.
     #}
-    where "RUN_DATE"::date >= (
-        select coalesce(max(run_date), '1900-01-01'::date)
-             - interval '{{ var("window_lookback_days") }} days'
+    where cast(run_date as date) >= (
+        select date_add('day', -{{ var("window_lookback_days") }}, coalesce(max(run_date), date '1900-01-01'))
         from {{ this }}
     )
     {% endif %}
@@ -56,8 +57,8 @@ deduplicated as (
     select
         *,
         row_number() over (
-            partition by "MD5_HASH"
-            order by "EXECUTION_ID" desc, "RUN_DATE" desc
+            partition by md5_hash
+            order by execution_id desc, run_date desc
         ) as _row_num
 
     from source
@@ -68,28 +69,27 @@ renamed as (
 
     select
         -- Natural key
-        "SYMBOL"                        as symbol,
-        "DATE"::timestamp               as datetime,
+        symbol                          as symbol,
+        cast(date as timestamp)         as datetime,
 
-        -- Prices. Landing stores these as double precision; numeric avoids
-        -- float drift once returns and ratios are computed on top.
-        "OPEN"::numeric                 as open,
-        "HIGH"::numeric                 as high,
-        "LOW"::numeric                  as low,
-        "CLOSE"::numeric                as close,
+        -- Prices. Cast to double to avoid Trino bare decimal(38,0) truncation
+        -- and decimal overflow in downstream ratio chains.
+        cast(open as double)            as open,
+        cast(high as double)            as high,
+        cast(low as double)             as low,
+        cast(close as double)           as close,
 
-        -- Quoted because the landing columns really do contain spaces.
-        "ADJ CLOSE"::numeric            as adj_close,
-        "STOCK SPLITS"::numeric         as stock_splits,
-        "DIVIDENDS"::numeric            as dividends,
+        cast(adj_close as double)       as adj_close,
+        cast(stock_splits as double)    as stock_splits,
+        cast(dividends as double)       as dividends,
 
         -- Volume arrives as double precision despite being a share count.
-        "VOLUME"::bigint                as volume,
+        cast(volume as bigint)          as volume,
 
         -- Ingestion metadata, carried through for lineage and watermarking.
-        "RUN_DATE"::date                as run_date,
-        "EXECUTION_ID"                  as execution_id,
-        "MD5_HASH"                      as md5_hash
+        cast(run_date as date)          as run_date,
+        execution_id                    as execution_id,
+        md5_hash                        as md5_hash
 
     from deduplicated
     where _row_num = 1

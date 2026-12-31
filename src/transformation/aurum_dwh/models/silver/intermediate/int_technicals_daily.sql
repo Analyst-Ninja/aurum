@@ -50,8 +50,10 @@
 {{
     config(
         materialized='incremental',
+        table_type='iceberg',
         unique_key=['symbol', 'date'],
-        incremental_strategy='delete+insert'
+        incremental_strategy='merge',
+        partitioned_by=['year(date)']
     )
 }}
 
@@ -74,8 +76,7 @@ bars as (
 
     {% if is_incremental() %}
     where date >= (
-        select coalesce(max(date), '1900-01-01'::date)
-             - interval '{{ var("window_lookback_days") }} days'
+        select date_add('day', -{{ var("window_lookback_days") }}, coalesce(max(date), date '1900-01-01'))
         from {{ this }}
     )
     {% endif %}
@@ -132,12 +133,12 @@ returns as (
         lag(adj_close) over w_symbol                            as prev_close,
         adj_close - lag(adj_close) over w_symbol                as price_diff,
 
-        adj_close / nullif(lag(adj_close,   1) over w_symbol, 0) - 1 as ret_1d,
-        adj_close / nullif(lag(adj_close,   5) over w_symbol, 0) - 1 as ret_5d,
-        adj_close / nullif(lag(adj_close,  21) over w_symbol, 0) - 1 as ret_21d,
-        adj_close / nullif(lag(adj_close,  63) over w_symbol, 0) - 1 as ret_63d,
-        adj_close / nullif(lag(adj_close, 126) over w_symbol, 0) - 1 as ret_126d,
-        adj_close / nullif(lag(adj_close, 252) over w_symbol, 0) - 1 as ret_252d,
+        adj_close / nullif(lag(adj_close,   1) over w_symbol, 0e0) - 1e0 as ret_1d,
+        adj_close / nullif(lag(adj_close,   5) over w_symbol, 0e0) - 1e0 as ret_5d,
+        adj_close / nullif(lag(adj_close,  21) over w_symbol, 0e0) - 1e0 as ret_21d,
+        adj_close / nullif(lag(adj_close,  63) over w_symbol, 0e0) - 1e0 as ret_63d,
+        adj_close / nullif(lag(adj_close, 126) over w_symbol, 0e0) - 1e0 as ret_126d,
+        adj_close / nullif(lag(adj_close, 252) over w_symbol, 0e0) - 1e0 as ret_252d,
 
         {#
             The canonical momentum factor: the 12-month return with the most
@@ -146,23 +147,23 @@ returns as (
             effect, and leaving it in cancels the signal.
         #}
         lag(adj_close, 21) over w_symbol
-            / nullif(lag(adj_close, 252) over w_symbol, 0) - 1   as mom_12_1,
+            / nullif(lag(adj_close, 252) over w_symbol, 0e0) - 1e0       as mom_12_1,
 
         {#
             Overnight gap: where today opened relative to yesterday close.
         #}
-        adj_open / nullif(lag(adj_close) over w_symbol, 0) - 1   as gap_overnight,
+        adj_open / nullif(lag(adj_close) over w_symbol, 0e0) - 1e0       as gap_overnight,
 
         {#
-            Wilder true range. greatest() ignores NULLs, so the first bar of
-            a symbol falls back to the plain high-low span rather than
-            returning NULL.
+            Wilder true range. Trino greatest() propagates NULLs, so the lag
+            terms coalesce to adj_high - adj_low so bar 1 keeps its plain
+            high-low span rather than turning NULL.
         #}
         greatest(
             adj_high - adj_low,
-            abs(adj_high - lag(adj_close) over w_symbol),
-            abs(adj_low  - lag(adj_close) over w_symbol)
-        )                                                        as true_range
+            coalesce(abs(adj_high - lag(adj_close) over w_symbol), adj_high - adj_low),
+            coalesce(abs(adj_low  - lag(adj_close) over w_symbol), adj_high - adj_low)
+        )                                                                as true_range
 
     from joined
 
@@ -210,14 +211,14 @@ rolling as (
             here and its minimum is taken in the next CTE - a window function
             cannot be nested inside another window function.
         #}
-        adj_close / nullif(max(adj_close) over w_252, 0) - 1     as drawdown_252d,
+        adj_close / nullif(max(adj_close) over w_252, 0e0) - 1e0 as drawdown_252d,
 
         -- --------------------------------------------------------------
         -- Volatility and risk. sqrt(252) annualizes a daily stdev.
         -- --------------------------------------------------------------
-        stddev_samp(log_ret) over w_21  * sqrt(252)  as vol_21d,
-        stddev_samp(log_ret) over w_63  * sqrt(252)  as vol_63d,
-        stddev_samp(log_ret) over w_252 * sqrt(252)  as vol_252d,
+        stddev_samp(log_ret) over w_21  * sqrt(252e0) as vol_21d,
+        stddev_samp(log_ret) over w_63  * sqrt(252e0) as vol_63d,
+        stddev_samp(log_ret) over w_252 * sqrt(252e0) as vol_252d,
 
         {#
             Parkinson high-low estimator: sqrt(mean(ln(H/L)^2) / (4 ln 2)).
@@ -226,16 +227,17 @@ rolling as (
             sample size. Blind to overnight gaps, which is why both are kept.
         #}
         sqrt(
-            avg(power(ln(adj_high / nullif(adj_low, 0)), 2)) over w_21
-            / (4 * ln(2.0))
-        ) * sqrt(252)                                as parkinson_vol_21d,
+            avg(power(ln(adj_high / nullif(adj_low, 0e0)), 2e0)) over w_21
+            / (4e0 * ln(2e0))
+        ) * sqrt(252e0)                              as parkinson_vol_21d,
 
         {#
             Downside deviation: the same dispersion measure but counting only
-            losses. least(log_ret, 0) zeroes the up days rather than dropping
-            them, which is the Sortino convention.
+            losses. least(log_ret, 0e0) zeroes the up days rather than dropping
+            them, which is the Sortino convention. Under Trino NULL propagation,
+            bar 1 returns NULL so avg() skips the undefined return.
         #}
-        sqrt(avg(power(least(log_ret, 0), 2)) over w_21) * sqrt(252)
+        sqrt(avg(power(least(log_ret, 0e0), 2e0)) over w_21) * sqrt(252e0)
                                                      as downside_dev_21d,
 
         {#
@@ -252,19 +254,18 @@ rolling as (
             formula in docs/warehouse/data-dictionary.md.
         #}
         (avg(log_ret) over w_21 - {{ rf_daily }})
-            / nullif(stddev_samp(log_ret) over w_21, 0) * sqrt(252)
+            / nullif(stddev_samp(log_ret) over w_21, 0e0) * sqrt(252e0)
                                                      as sharpe_21d,
         (avg(log_ret) over w_63 - {{ rf_daily }})
-            / nullif(stddev_samp(log_ret) over w_63, 0) * sqrt(252)
+            / nullif(stddev_samp(log_ret) over w_63, 0e0) * sqrt(252e0)
                                                      as sharpe_63d,
 
         {#
-            Beta against the equal-weight universe. regr_count is the number of
-            rows where BOTH series are non-null; requiring 200 of a possible
-            252 keeps a half-warm window from reporting a confident beta.
+            Beta against the equal-weight universe. Requires at least 200 paired
+            observations out of 252 where BOTH series are non-null.
         #}
         case
-            when regr_count(log_ret, market_log_ret) over w_252 >= 200
+            when count(case when log_ret is not null and market_log_ret is not null then 1 end) over w_252 >= 200
                 then regr_slope(log_ret, market_log_ret) over w_252
         end                                          as beta_252d,
 
@@ -275,7 +276,7 @@ rolling as (
             residuals row by row.
         #}
         case
-            when regr_count(log_ret, market_log_ret) over w_252 >= 200
+            when count(case when log_ret is not null and market_log_ret is not null then 1 end) over w_252 >= 200
                 then corr(log_ret, market_log_ret) over w_252
         end                                          as market_corr_252d,
 
@@ -285,7 +286,7 @@ rolling as (
         avg(dollar_volume) over w_21                 as adv_21d,
 
         (adj_volume - avg(adj_volume) over w_21)
-            / nullif(stddev_samp(adj_volume) over w_21, 0)
+            / nullif(stddev_samp(adj_volume) over w_21, 0e0)
                                                      as volume_zscore_21d,
 
         {#
@@ -293,7 +294,7 @@ rolling as (
             are tiny in absolute terms (~1e-11) - that is expected, the feature
             is only ever used cross-sectionally after ranking or z-scoring.
         #}
-        avg(abs(ret_1d) / nullif(dollar_volume, 0)) over w_21
+        avg(abs(ret_1d) / nullif(dollar_volume, 0e0)) over w_21
                                                      as amihud_illiq_21d,
 
         {#
@@ -315,7 +316,7 @@ rolling as (
             meaningful scale, which the raw slope did not.
         #}
         sum(signed_volume) over w_21
-            / nullif(sum(adj_volume) over w_21, 0)   as obv_flow_21d,
+            / nullif(sum(adj_volume) over w_21, 0e0) as obv_flow_21d,
 
         -- --------------------------------------------------------------
         -- Oscillators
@@ -323,10 +324,11 @@ rolling as (
         {#
             RSI on simple 14-bar means of gains and losses (Cutler's RSI)
             rather than Wilder's recursive smoothing - same reason as ATR
-            above. Bounded 0..100 either way.
+            above. Bounded 0..100 either way. Under Trino NULL propagation,
+            bar 1 returns NULL so avg() skips the undefined return.
         #}
-        avg(greatest( price_diff, 0)) over w_14       as avg_gain_14,
-        avg(greatest(-price_diff, 0)) over w_14       as avg_loss_14,
+        avg(greatest( price_diff, 0e0)) over w_14    as avg_gain_14,
+        avg(greatest(-price_diff, 0e0)) over w_14    as avg_loss_14,
 
         {#
             MACD built on SIMPLE moving averages, not exponential. Postgres has
@@ -410,15 +412,15 @@ final as (
         ma_20,
         ma_50,
         ma_200,
-        adj_close / nullif(ma_50,  0) - 1                    as price_to_ma_50,
-        adj_close / nullif(ma_200, 0) - 1                    as price_to_ma_200,
-        ma_50     / nullif(ma_200, 0) - 1                    as ma_50_over_200,
+        adj_close / nullif(ma_50,  0e0) - 1e0                as price_to_ma_50,
+        adj_close / nullif(ma_200, 0e0) - 1e0                as price_to_ma_200,
+        ma_50     / nullif(ma_200, 0e0) - 1e0                as ma_50_over_200,
 
         high_252d,
         low_252d,
         -- Negative: distance BELOW the 52-week high. 0 = at the high.
-        adj_close / nullif(high_252d, 0) - 1                 as dist_from_52w_high,
-        adj_close / nullif(low_252d,  0) - 1                 as dist_from_52w_low,
+        adj_close / nullif(high_252d, 0e0) - 1e0             as dist_from_52w_high,
+        adj_close / nullif(low_252d,  0e0) - 1e0             as dist_from_52w_low,
 
         -- Volatility and risk.
         vol_21d,
@@ -427,7 +429,7 @@ final as (
         parkinson_vol_21d,
         downside_dev_21d,
         atr_14,
-        atr_14 / nullif(adj_close, 0)                        as atr_pct,
+        atr_14 / nullif(adj_close, 0e0)                      as atr_pct,
         max_drawdown_252d,
         sharpe_21d,
         sharpe_63d,
@@ -435,10 +437,11 @@ final as (
 
         {#
             Idiosyncratic volatility - the part of the symbol variance the
-            market does not explain. greatest(..., 0) guards the sqrt against a
-            correlation that rounds marginally past 1.
+            market does not explain. greatest(..., 0e0) guards the sqrt against
+            a correlation that rounds marginally past 1. Under Trino NULL
+            propagation, NULL market_corr_252d returns NULL instead of 0.
         #}
-        vol_252d * sqrt(greatest(1 - power(market_corr_252d, 2), 0))
+        vol_252d * sqrt(greatest(1e0 - power(market_corr_252d, 2e0), 0e0))
                                                              as idio_vol_252d,
         market_corr_252d,
 
@@ -456,9 +459,9 @@ final as (
         #}
         case
             when avg_loss_14 is null or avg_gain_14 is null then null
-            when avg_loss_14 = 0 and avg_gain_14 = 0        then 50.0
-            when avg_loss_14 = 0                           then 100.0
-            else 100.0 - (100.0 / (1.0 + avg_gain_14 / avg_loss_14))
+            when avg_loss_14 = 0e0 and avg_gain_14 = 0e0    then 50e0
+            when avg_loss_14 = 0e0                          then 100e0
+            else 100e0 - (100e0 / (1e0 + avg_gain_14 / avg_loss_14))
         end                                                  as rsi_14,
 
         macd,
@@ -470,9 +473,9 @@ final as (
             the lower edge and 1 at the upper. Width is the band span relative
             to its own midline - a volatility-regime measure.
         #}
-        (adj_close - (ma_20 - 2 * sd_20))
-            / nullif(4 * sd_20, 0)                           as bollinger_pctb_20,
-        (4 * sd_20) / nullif(ma_20, 0)                       as bollinger_width_20,
+        (adj_close - (ma_20 - 2e0 * sd_20))
+            / nullif(4e0 * sd_20, 0e0)                       as bollinger_pctb_20,
+        (4e0 * sd_20) / nullif(ma_20, 0e0)                   as bollinger_width_20,
 
         {#
             Stochastic %K, clamped to [0, 100].
@@ -484,16 +487,14 @@ final as (
             Clamping keeps the 0-100 range the indicator is defined on, which
             the schema test then asserts rather than tolerates.
 
-            greatest() and least() IGNORE nulls in Postgres rather than
-            propagating them, so the flat-range case is short-circuited by an
-            explicit case expression - clamping it directly would report a
-            zero-range bar as %K = 0 instead of NULL.
+            The flat-range case is explicitly short-circuited so a zero-range
+            bar reports NULL rather than 0.
         #}
         case
-            when nullif(high_14d - low_14d, 0) is null then null
+            when nullif(high_14d - low_14d, 0e0) is null then null
             else least(greatest(
-                     (adj_close - low_14d) / (high_14d - low_14d) * 100,
-                 0), 100)
+                     (adj_close - low_14d) / (high_14d - low_14d) * 100e0,
+                 0e0), 100e0)
         end                                                  as stoch_k_14,
 
         -- Carried through: int_features_daily prices its valuation ratios off
@@ -525,8 +526,7 @@ final as (
         it; nothing else would have.
     #}
     where date >= (
-        select coalesce(max(date), '1900-01-01'::date)
-             - interval '{{ var("window_rewrite_days") }} days'
+        select date_add('day', -{{ var("window_rewrite_days") }}, coalesce(max(date), date '1900-01-01'))
         from {{ this }}
     )
     {% endif %}

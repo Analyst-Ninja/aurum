@@ -107,6 +107,7 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: scripts/deploy.sh apply
         env:
+          # DB passwords are optional while TF_VAR_rds_enabled defaults to false.
           TF_VAR_db_password: ${{ secrets.TF_VAR_DB_PASSWORD }}
           TF_VAR_sec_user_agent: ${{ secrets.TF_VAR_SEC_USER_AGENT }}
           TF_VAR_alert_email: ${{ secrets.TF_VAR_ALERT_EMAIL }}

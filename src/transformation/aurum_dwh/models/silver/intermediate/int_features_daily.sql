@@ -27,8 +27,10 @@
 {{
     config(
         materialized='incremental',
+        table_type='iceberg',
         unique_key=['symbol', 'date'],
-        incremental_strategy='delete+insert'
+        incremental_strategy='merge',
+        partitioned_by=['year(date)']
     )
 }}
 
@@ -53,8 +55,7 @@ bars as (
         should have been visible on rather than only the days since the last run.
     #}
     where date >= (
-        select coalesce(max(date), '1900-01-01'::date)
-             - interval '{{ var("window_lookback_days") }} days'
+        select date_add('day', -{{ var("window_lookback_days") }}, coalesce(max(date), date '1900-01-01'))
         from {{ this }}
     )
     {% endif %}
@@ -72,7 +73,7 @@ with_volume as (
 
 ),
 
-fundamentals as (
+fundamentals_ranked as (
 
     {#
         One fundamental row per (symbol, available_from). Quarterly and annual
@@ -81,13 +82,23 @@ fundamentals as (
         Rows with a NULL available_from cannot be safely dated and are dropped
         rather than defaulted - a missing feature beats a leaked one.
     #}
-    select distinct on (symbol, available_from) *
+    select
+        *,
+        row_number() over (
+            partition by symbol, available_from
+            order by case when period_type = 'quarterly' then 0 else 1 end
+        ) as _rn
     from {{ ref('int_fundamental_ratios') }}
     where available_from is not null
-    order by
-        symbol,
-        available_from,
-        case when period_type = 'quarterly' then 0 else 1 end
+
+),
+
+fundamentals as (
+
+    select
+        {{ dbt_utils.star(from=ref('int_fundamental_ratios')) }}
+    from fundamentals_ranked
+    where _rn = 1
 
 ),
 
@@ -153,7 +164,7 @@ final as (
             never be negative, and a run of values past ~130 means a filing was
             missed.
         #}
-        (date - available_from) as days_since_available,
+        date_diff('day', available_from, date) as days_since_available,
 
         {#
             RAW close, reconstructed as adj_close / adj_factor.
@@ -167,13 +178,13 @@ final as (
             is the correct input; every technical feature stays on the adjusted
             series.
         #}
-        (adj_close / nullif(adj_factor, 0))                       as close_raw,
+        (adj_close / nullif(adj_factor, 0e0))                     as close_raw,
 
         -- ---------------------------------------------------------------
         -- Valuation. Quarterly fundamentals over a daily price.
         -- ---------------------------------------------------------------
 
-        (adj_close / nullif(adj_factor, 0)) * shares_outstanding  as market_cap,
+        (adj_close / nullif(adj_factor, 0e0)) * shares_outstanding as market_cap,
 
         {#
             Negative for a loss-making company, which is the honest answer -
@@ -181,33 +192,33 @@ final as (
             wants to short. earnings_yield is the better-behaved inverse and is
             what cross-sectional ranking should generally use.
         #}
-        (adj_close / nullif(adj_factor, 0)) / nullif(eps_ttm, 0)  as price_to_earnings,
-        eps_ttm / nullif(adj_close / nullif(adj_factor, 0), 0)    as earnings_yield,
+        (adj_close / nullif(adj_factor, 0e0)) / nullif(eps_ttm, 0e0) as price_to_earnings,
+        eps_ttm / nullif(adj_close / nullif(adj_factor, 0e0), 0e0)   as earnings_yield,
 
-        (adj_close / nullif(adj_factor, 0)) * shares_outstanding
-            / nullif(revenue_ttm, 0)                              as price_to_sales,
+        (adj_close / nullif(adj_factor, 0e0)) * shares_outstanding
+            / nullif(revenue_ttm, 0e0)                            as price_to_sales,
 
-        (adj_close / nullif(adj_factor, 0)) * shares_outstanding
-            / nullif(total_equity, 0)                             as price_to_book,
+        (adj_close / nullif(adj_factor, 0e0)) * shares_outstanding
+            / nullif(total_equity, 0e0)                           as price_to_book,
 
         free_cash_flow_ttm
-            / nullif((adj_close / nullif(adj_factor, 0)) * shares_outstanding, 0)
+            / nullif((adj_close / nullif(adj_factor, 0e0)) * shares_outstanding, 0e0)
                                                                   as fcf_yield,
 
         {#
             Enterprise value: what an acquirer pays for the operating business -
             equity plus the debt assumed, less the cash that comes with it.
         #}
-        ((adj_close / nullif(adj_factor, 0)) * shares_outstanding
-            + coalesce(total_debt, 0)
-            - coalesce(cash_and_equivalents, 0)
-            - coalesce(short_term_investments, 0))                as enterprise_value,
+        ((adj_close / nullif(adj_factor, 0e0)) * shares_outstanding
+            + coalesce(total_debt, 0e0)
+            - coalesce(cash_and_equivalents, 0e0)
+            - coalesce(short_term_investments, 0e0))              as enterprise_value,
 
-        ((adj_close / nullif(adj_factor, 0)) * shares_outstanding
-            + coalesce(total_debt, 0)
-            - coalesce(cash_and_equivalents, 0)
-            - coalesce(short_term_investments, 0))
-            / nullif(ebitda_ttm, 0)                               as ev_to_ebitda,
+        ((adj_close / nullif(adj_factor, 0e0)) * shares_outstanding
+            + coalesce(total_debt, 0e0)
+            - coalesce(cash_and_equivalents, 0e0)
+            - coalesce(short_term_investments, 0e0))
+            / nullif(ebitda_ttm, 0e0)                             as ev_to_ebitda,
 
         {#
             Leverage against market value rather than book. Book equity goes
@@ -215,7 +226,7 @@ final as (
             market cap cannot.
         #}
         total_debt
-            / nullif((adj_close / nullif(adj_factor, 0)) * shares_outstanding, 0)
+            / nullif((adj_close / nullif(adj_factor, 0e0)) * shares_outstanding, 0e0)
                                                                   as debt_to_market_cap,
 
         {#
@@ -223,7 +234,7 @@ final as (
             shares_outstanding, which is a point-in-time fundamental, and
             technicals is deliberately fundamental-free.
         #}
-        avg_volume_21d / nullif(shares_outstanding, 0)            as turnover_21d
+        avg_volume_21d / nullif(shares_outstanding, 0e0)          as turnover_21d
 
     from joined
 
@@ -236,8 +247,7 @@ final as (
         truncated frame.
     #}
     where date >= (
-        select coalesce(max(date), '1900-01-01'::date)
-             - interval '{{ var("window_rewrite_days") }} days'
+        select date_add('day', -{{ var("window_rewrite_days") }}, coalesce(max(date), date '1900-01-01'))
         from {{ this }}
     )
     {% endif %}

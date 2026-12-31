@@ -1,7 +1,7 @@
 """Run configuration for the modelling subsystem.
 
-One YAML fully specifies a run, mirroring the ingestion framework. Credentials are
-env var *names*, resolved at connect time from the repo-root ``.env``.
+One YAML fully specifies a run, mirroring the ingestion framework. Athena settings are
+env var *names*, resolved at query time from the repo-root ``.env``.
 
 Every model forbids extra keys, so a mistyped one fails at load with the offending
 key named rather than being silently ignored.
@@ -44,17 +44,17 @@ class SourceConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    db_schema: str
-    table: str
+    db_schema: str = "aurum_gold"
+    table: str = "mart_training_set"
     # Inference reads the feature mart, which by construction has no target columns —
     # that is what makes the manifest replay a real check rather than a formality.
     predict_table: str = "mart_features"
-    db_name: str
     # Env var NAMES, not values.
-    host: str
-    port: str
-    username: str
-    password: str
+    region_env: str = "AWS_REGION"
+    workgroup_env: str = "AURUM_ATHENA_WORKGROUP"
+    staging_dir_env: str = "AURUM_ATHENA_STAGING_DIR"
+    lake_bucket_env: str = "AURUM_LAKE_BUCKET"
+    catalog_env: str = "AURUM_GLUE_CATALOG"
 
 
 class CacheConfig(BaseModel):

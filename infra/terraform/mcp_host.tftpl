@@ -7,10 +7,10 @@ set -euo pipefail
 dnf install -y docker
 systemctl enable --now docker
 
-# The unit pulls the pinned image, reads the read-only credentials from SSM at start (so a
-# rotated password needs only a restart, never a rebuild), and runs on the host network so
-# the server's loopback bind is the instance's loopback — reachable by SSM port-forward and
-# by nothing else. The security group has no ingress rules at all.
+# The unit pulls the pinned image and runs on the host network so the server's loopback
+# bind is the instance's loopback — reachable by SSM port-forward and by nothing else.
+# The security group has no ingress rules at all. When rds_enabled is true, legacy DB
+# credentials are also read from SSM at start so a rotated password needs only a restart.
 cat > /usr/local/bin/aurum-mcp-start.sh <<'SCRIPT'
 #!/bin/bash
 set -euo pipefail
@@ -21,19 +21,28 @@ image="${image}"
 
 aws ecr get-login-password --region "$region" \
   | docker login --username AWS --password-stdin "$registry"
-
+%{ if rds_enabled }
 # Exported, then passed by name with `-e VAR`, so the password never appears in argv.
 AURUM_MCP_USERNAME=$(aws ssm get-parameter --region "$region" \
   --name "/${project}/mcp_username" --query Parameter.Value --output text)
 AURUM_MCP_PASSWORD=$(aws ssm get-parameter --region "$region" --with-decryption \
   --name "/${project}/mcp_password" --query Parameter.Value --output text)
 export AURUM_MCP_USERNAME AURUM_MCP_PASSWORD
-
+%{ endif }
 docker rm -f aurum-mcp >/dev/null 2>&1 || true
 exec docker run --rm --name aurum-mcp --network host \
-  -e HOST="${db_host}" -e PORT=5432 \
+%{ if rds_enabled }  -e HOST="${db_host}" -e PORT=5432 \
   -e AURUM_MCP_USERNAME -e AURUM_MCP_PASSWORD \
+%{ endif }  -e AWS_REGION="${region}" \
+  -e AURUM_LAKE_BUCKET="${lake_bucket}" \
+  -e AURUM_ATHENA_WORKGROUP="${athena_workgroup}" \
+  -e AURUM_ATHENA_STAGING_DIR="${athena_staging}" \
+  -e AURUM_GLUE_CATALOG="${glue_catalog}" \
+  -e AURUM_MCP_WORKGROUP="${athena_workgroup}" \
+  -e AURUM_MCP_STAGING_DIR="${athena_staging}" \
   -e AURUM_MCP_SCHEMAS="${schemas}" \
+  -e AURUM_MCP_TIMEOUT_MS="30000" \
+  -e AURUM_MCP_MAX_ROWS="1000" \
   -e AURUM_ARTIFACTS_BUCKET="${artifacts_bucket}" \
   "$image"
 SCRIPT

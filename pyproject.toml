@@ -5,11 +5,13 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "boto3>=1.43.89",
     "dotenv>=0.9.9",
     "edgartools==5.53.0",
     "pandas==3.0.5",
     "pandas-stubs>=3.0.5.260730",
     "psycopg2-binary>=2.9.12",
+    "pyarrow>=25.0.0",
     "pydantic==2.13.5",
     "pydantic-settings==2.15.0",
     "pytickertick>=1.0.0",
@@ -32,16 +34,12 @@ dev = [
 # --no-build install path does not have to build dbt-core's sdist-only
 # transitive dep (dbt-core-experimental-parser). Run it with: uv run --group dbt dbt ...
 dbt = [
-    "dbt-postgres>=1.11.0",
+    "dbt-athena>=1.9.0",
 ]
 modeling = [
     "aiobotocore[boto3]>=3.9.2",
-    "asyncpg>=0.32.0",
-    "boto3>=1.43.89",
-    "greenlet>=3.5.3",
     "lightgbm>=4.7.0",
     "matplotlib>=3.11.1",
-    "pyarrow>=25.0.0",
     "scikit-learn>=1.5",
     "scipy>=1.18.1",
 ]

@@ -35,6 +35,7 @@ docs/
 | set up from an empty machine | [`operations/local-setup.md`](operations/local-setup.md) |
 | query the warehouse | [`warehouse/data-dictionary.md`](warehouse/data-dictionary.md) |
 | add a feature, or change a model | [`warehouse/dwh-medallion.md`](warehouse/dwh-medallion.md) |
+| migrate the warehouse from RDS Postgres to Amazon Athena + Iceberg | [`warehouse/athena-migration-roadmap.md`](warehouse/athena-migration-roadmap.md) |
 | add a new data source | [`ingestion/datasource-framework.md`](ingestion/datasource-framework.md) |
 | train a model, or understand what we predict | [`modeling/modeling-design.md`](modeling/modeling-design.md) |
 | change the feature set | [`modeling/feature-selection-shap.md`](modeling/feature-selection-shap.md) |
@@ -70,6 +71,7 @@ docs/
 |---|---|
 | [`dwh-medallion.md`](warehouse/dwh-medallion.md) | The medallion as built: layer map, model DAG, feature catalogue with formulas, the point-in-time lag decision, the incremental-lookback rule, how to add a feature, the SHAP loop, known approximations |
 | [`data-dictionary.md`](warehouse/data-dictionary.md) | Every field in every layer — landing, bronze, silver, gold — with types, grains and gotchas |
+| [`athena-migration-roadmap.md`](warehouse/athena-migration-roadmap.md) | End-to-end roadmap and implementation contract for migrating AURUM from RDS Postgres to Amazon Athena + S3 + AWS Glue + Apache Iceberg (`dbt-athena`), including SQL dialect rewrites, IAM read-only MCP design, cost breakdown, and user deployment checklist |
 
 ### warehouse/rationale/ — why, not what
 
