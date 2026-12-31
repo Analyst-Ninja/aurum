@@ -6,8 +6,7 @@ are read once, on first use, and held in memory.
 
 ``target/`` is gitignored, so a fresh clone, CI and the container have no such files. That
 is not an error: an empty catalog is filled by one ``information_schema`` query instead, and
-any single table the files do not know is looked up the same way and cached. Postgres has no
-``DESCRIBE`` or ``SHOW COLUMNS``; ``information_schema.columns`` is the equivalent.
+any single table the files do not know is looked up the same way and cached.
 """
 
 import json
@@ -16,22 +15,33 @@ from pathlib import Path
 from typing import Any
 
 from src.mcp.db import allowed_schemas, logger, run_select
+from src.utils.athena import validate_identifier
 from src.utils.env import load_env
 
 DEFAULT_TARGET = (
     Path(__file__).resolve().parents[1] / "transformation" / "aurum_dwh" / "target"
 )
 
-LIVE_COLUMNS_SQL = """
-    SELECT table_schema, table_name, column_name, data_type
-    FROM information_schema.columns
-    WHERE table_schema = ANY(:schemas)
-      AND (CAST(:tbl AS text) IS NULL OR table_name = :tbl)
-    ORDER BY table_schema, table_name, ordinal_position
-"""
-
 # "schema.table" -> {"description": str, "columns": [{"name", "type", "description"}]}
 _catalog: dict[str, dict[str, Any]] | None = None
+
+
+def _live_columns_sql(schemas: list[str], table: str | None = None) -> str:
+    """Build validated Trino SQL against ``information_schema.columns``."""
+    safe_schemas = [validate_identifier(s) for s in schemas]
+    if not safe_schemas:
+        raise ValueError("At least one schema is required")
+    in_list = ", ".join(f"'{s}'" for s in safe_schemas)
+    table_clause = ""
+    if table is not None:
+        safe_table = validate_identifier(table)
+        table_clause = f" AND table_name = '{safe_table}'"
+    return (
+        "SELECT table_schema, table_name, column_name, data_type "
+        "FROM information_schema.columns "
+        f"WHERE table_schema IN ({in_list}){table_clause} "
+        "ORDER BY table_schema, table_name, ordinal_position"
+    )
 
 
 def load_dbt(target_dir: Path, schemas: list[str]) -> dict[str, dict[str, Any]]:
@@ -66,8 +76,8 @@ def load_dbt(target_dir: Path, schemas: list[str]) -> dict[str, dict[str, Any]]:
 
 
 def load_live(schemas: list[str], table: str | None = None) -> dict[str, dict[str, Any]]:
-    """One bound-parameter query against information_schema, grouped into catalog shape."""
-    result = run_select(LIVE_COLUMNS_SQL, {"schemas": schemas, "tbl": table}, max_rows=100_000)
+    """One validated query against information_schema, grouped into catalog shape."""
+    result = run_select(_live_columns_sql(schemas, table), max_rows=100_000)
     tables: dict[str, dict[str, Any]] = {}
     for schema, name, column, dtype in result["rows"]:
         entry = tables.setdefault(f"{schema}.{name}", {"description": "", "columns": []})

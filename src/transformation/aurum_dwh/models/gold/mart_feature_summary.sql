@@ -29,7 +29,9 @@
 
 {{
     config(
-        materialized='table'
+        materialized='table',
+        table_type='iceberg',
+        partitioned_by=['year(date)']
     )
 }}
 
@@ -76,7 +78,7 @@
         {% set seed_query %}
             select feature_name
             from {{ seed_relation }}
-            where lower(selected::text) in ('true', 't', '1')
+            where lower(cast(selected as varchar)) in ('true', 't', '1')
             order by rank
         {% endset %}
 

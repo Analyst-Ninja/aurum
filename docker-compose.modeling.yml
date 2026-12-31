@@ -14,27 +14,23 @@ services:
       dockerfile: docker/aurum.Dockerfile
     image: aurum:local
 
-    # Credentials come from the same repo-root .env the host uses. Configs reference
-    # env var *names* (host: HOST), so nothing in src/modeling/configs/ changes — and
-    # docker/dbt/profiles.yml reads the same variables, so dbt needs no separate wiring.
+    # AWS, Athena, Glue, and S3 lake settings come from the repo-root .env the host uses.
+    # Configs and docker/dbt/profiles.yml read the same AURUM_* / AWS_* environment
+    # variables, so dbt, ingestion, modeling, and inference need no separate wiring.
     env_file:
       - .env
 
-    # ...except HOST. Postgres runs on the host machine, not in compose: the panel is
-    # ~2.9M rows and copying it into a throwaway database is the wrong trade for a
-    # local-first project. host.docker.internal is Docker Desktop's name for the host;
-    # extra_hosts makes it resolve on Linux too.
     environment:
-      HOST: host.docker.internal
+      - AWS_REGION=${AWS_REGION:-us-east-1}
+      - AWS_PROFILE
       # The image carries no .git (and no git binary), so the registry cannot work out
       # which commit a run came from — every containerised run would be stamped
       # `{date}-unknown` and two on the same day would overwrite each other. Pass it in:
       #   AURUM_GIT_SHA=$(git rev-parse HEAD) docker compose -f docker-compose.modeling.yml run --rm trainer model train -c ...
-      AURUM_GIT_SHA: ${AURUM_GIT_SHA:-}
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+      - AURUM_GIT_SHA=${AURUM_GIT_SHA:-}
 
-    # Artifacts and the Parquet training cache have to outlive the container.
+    # Artifacts, the Parquet training cache, and local AWS credentials (for Athena/Glue/S3).
     volumes:
       - ./models:/app/models
       - ./data:/app/data
+      - ~/.aws:/home/aurum/.aws:ro

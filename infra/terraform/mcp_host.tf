@@ -11,7 +11,8 @@
 # Design: docs/mcp/mcp-server-design.md, docs/infra/aws-deployment-plan.md.
 
 locals {
-  mcp_count = var.mcp_enabled ? 1 : 0
+  mcp_count     = var.mcp_enabled ? 1 : 0
+  mcp_rds_count = var.mcp_enabled && var.rds_enabled ? 1 : 0
 }
 
 # Latest Amazon Linux 2023, x86_64 because the image is built linux/amd64. The AMI id is
@@ -28,7 +29,7 @@ resource "aws_security_group" "mcp" {
   vpc_id      = data.aws_vpc.default.id
 
   egress {
-    description = "All outbound: SSM, ECR and RDS"
+    description = "All outbound: SSM, ECR, Athena, Glue, S3, and optional RDS"
     from_port   = 0
     to_port     = 0
     protocol    = "-1"
@@ -38,21 +39,20 @@ resource "aws_security_group" "mcp" {
   tags = { Name = "${var.project}-mcp" }
 }
 
-# --- Credentials -------------------------------------------------------------------
+# --- Legacy RDS Credentials (rds_enabled = true only) ------------------------------
 #
-# The MCP server connects as the read-only role, never the master user. Terraform stores the
-# credentials but does not create the role: infra/sql/mcp_readonly_role.sql is applied once,
-# by hand, as the warehouse owner, and var.mcp_password must match the password given there.
+# Retained only for staged cutover / rollback. When rds_enabled = false, MCP authenticates
+# exclusively via IAM to the aurum-mcp-readonly Athena workgroup.
 
 resource "aws_ssm_parameter" "mcp_username" {
-  count = local.mcp_count
+  count = local.mcp_rds_count
   name  = "/${var.project}/mcp_username"
   type  = "String"
   value = var.mcp_username
 }
 
 resource "aws_ssm_parameter" "mcp_password" {
-  count = local.mcp_count
+  count = local.mcp_rds_count
   name  = "/${var.project}/mcp_password"
   type  = "SecureString"
   value = var.mcp_password
@@ -99,13 +99,94 @@ data "aws_iam_policy_document" "mcp" {
     resources = [aws_ecr_repository.aurum.arn]
   }
 
+  dynamic "statement" {
+    for_each = var.rds_enabled ? [1] : []
+
+    content {
+      sid     = "ReadMcpCredentials"
+      actions = ["ssm:GetParameter"]
+      resources = concat(
+        aws_ssm_parameter.mcp_username[*].arn,
+        aws_ssm_parameter.mcp_password[*].arn,
+      )
+    }
+  }
+
+  # Read-only Athena execution restricted to the aurum-mcp-readonly workgroup (1 GB cap).
   statement {
-    sid     = "ReadMcpCredentials"
-    actions = ["ssm:GetParameter"]
-    resources = [
-      aws_ssm_parameter.mcp_username[0].arn,
-      aws_ssm_parameter.mcp_password[0].arn,
+    sid = "AthenaMcpReadOnly"
+    actions = [
+      "athena:StartQueryExecution",
+      "athena:StopQueryExecution",
+      "athena:GetQueryExecution",
+      "athena:GetQueryResults",
+      "athena:GetWorkGroup",
     ]
+    resources = [aws_athena_workgroup.mcp_readonly.arn]
+  }
+
+  # Glue catalog reads strictly scoped to aurum_gold and aurum_silver (no landing/bronze,
+  # no write actions).
+  statement {
+    sid = "GlueReadGoldAndSilver"
+    actions = [
+      "glue:GetDatabase",
+      "glue:GetDatabases",
+      "glue:GetTable",
+      "glue:GetTables",
+      "glue:GetPartition",
+      "glue:GetPartitions",
+    ]
+    resources = [
+      "arn:aws:glue:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:catalog",
+      aws_glue_catalog_database.gold.arn,
+      "arn:aws:glue:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:table/${aws_glue_catalog_database.gold.name}/*",
+      aws_glue_catalog_database.silver.arn,
+      "arn:aws:glue:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:table/${aws_glue_catalog_database.silver.name}/*",
+    ]
+  }
+
+  # S3 data lake access: read-only on gold and silver prefixes, read/write only on
+  # athena-results/mcp/. Zero access to landing/ or warehouse/aurum_bronze/.
+  statement {
+    sid       = "GetLakeBucketLocation"
+    actions   = ["s3:GetBucketLocation"]
+    resources = [aws_s3_bucket.lake.arn]
+  }
+
+  statement {
+    sid       = "ListLakeMcpPrefixes"
+    actions   = ["s3:ListBucket"]
+    resources = [aws_s3_bucket.lake.arn]
+    condition {
+      test     = "StringLike"
+      variable = "s3:prefix"
+      values = [
+        "warehouse/${aws_glue_catalog_database.gold.name}/*",
+        "warehouse/${aws_glue_catalog_database.silver.name}/*",
+        "athena-results/mcp/*",
+      ]
+    }
+  }
+
+  statement {
+    sid     = "ReadLakeGoldSilverAndMcpResults"
+    actions = ["s3:GetObject"]
+    resources = [
+      "${aws_s3_bucket.lake.arn}/warehouse/${aws_glue_catalog_database.gold.name}/*",
+      "${aws_s3_bucket.lake.arn}/warehouse/${aws_glue_catalog_database.silver.name}/*",
+      "${aws_s3_bucket.lake.arn}/athena-results/mcp/*",
+    ]
+  }
+
+  statement {
+    sid = "WriteLakeMcpResults"
+    actions = [
+      "s3:PutObject",
+      "s3:DeleteObject",
+      "s3:AbortMultipartUpload",
+    ]
+    resources = ["${aws_s3_bucket.lake.arn}/athena-results/mcp/*"]
   }
 
   # The decision tools fetch the newest trained run from the artifacts bucket. Read-only,
@@ -128,10 +209,14 @@ data "aws_iam_policy_document" "mcp" {
   }
 
   # SecureString parameters are decrypted with the account's default SSM key.
-  statement {
-    sid       = "DecryptSecureStrings"
-    actions   = ["kms:Decrypt"]
-    resources = ["arn:aws:kms:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:alias/aws/ssm"]
+  dynamic "statement" {
+    for_each = var.rds_enabled ? [1] : []
+
+    content {
+      sid       = "DecryptSecureStrings"
+      actions   = ["kms:Decrypt"]
+      resources = ["arn:aws:kms:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:alias/aws/ssm"]
+    }
   }
 }
 
@@ -174,13 +259,17 @@ resource "aws_instance" "mcp" {
   }
 
   user_data = templatefile("${path.module}/mcp_host.tftpl", {
-    project  = var.project
-    region   = data.aws_region.current.region
-    registry = "${data.aws_caller_identity.current.account_id}.dkr.ecr.${data.aws_region.current.region}.amazonaws.com"
-    image    = "${aws_ecr_repository.aurum.repository_url}:${var.mcp_image_tag}"
-    db_host  = aws_db_instance.aurum.address
-    schemas  = var.mcp_schemas
-
+    project          = var.project
+    region           = data.aws_region.current.region
+    registry         = "${data.aws_caller_identity.current.account_id}.dkr.ecr.${data.aws_region.current.region}.amazonaws.com"
+    image            = "${aws_ecr_repository.aurum.repository_url}:${var.mcp_image_tag}"
+    rds_enabled      = var.rds_enabled
+    db_host          = coalesce(one(aws_db_instance.aurum[*].address), "")
+    lake_bucket      = aws_s3_bucket.lake.bucket
+    athena_workgroup = aws_athena_workgroup.mcp_readonly.name
+    athena_staging   = "s3://${aws_s3_bucket.lake.bucket}/athena-results/mcp/"
+    glue_catalog     = "awsdatacatalog"
+    schemas          = var.mcp_schemas
     artifacts_bucket = aws_s3_bucket.artifacts.bucket
   })
 

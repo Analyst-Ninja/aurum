@@ -1,11 +1,12 @@
 source:
-  db_schema: gold
+  db_schema: aurum_gold
   table: mart_training_set
-  db_name: aurum
-  host: HOST
-  port: PORT
-  username: AURUM_USERNAME
-  password: AURUM_PASSWORD
+  predict_table: mart_features
+  region_env: AWS_REGION
+  workgroup_env: AURUM_ATHENA_WORKGROUP
+  staging_dir_env: AURUM_ATHENA_STAGING_DIR
+  lake_bucket_env: AURUM_LAKE_BUCKET
+  catalog_env: AURUM_GLUE_CATALOG
 target: fwd_ret_5d_excess
 cache:
   dir: data/training

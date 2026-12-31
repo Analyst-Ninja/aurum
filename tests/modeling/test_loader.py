@@ -1,3 +1,5 @@
+from datetime import datetime
+
 import pandas as pd
 import pyarrow as pa
 import pytest
@@ -8,91 +10,88 @@ from src.modeling.data.loader import (
     load_training_frame,
 )
 
-# What information_schema reports for a slice of gold.mart_training_set.
+# What information_schema reports for a slice of aurum_gold.mart_training_set.
 DECLARED_TYPES = {
-    "symbol": "text",
+    "symbol": "varchar(16)",
     "date": "date",
-    "revenue": "numeric",
-    "ret_21d": "double precision",
+    "revenue": "decimal(18, 4)",
+    "ret_21d": "double",
     "roe_decile": "integer",
+    "is_active": "boolean",
 }
 
 
-def test_panel_query_casts_every_number_to_float8():
-    # The cast is what stops psycopg2 handing back Decimals, which Arrow cannot
-    # convert to float32 — the reason this loader used to need a pandas cast layer.
-    query, schema = build_panel_query(DECLARED_TYPES, '"gold"."mart_training_set"')
+def test_panel_query_casts_every_number_to_double_with_aliases():
+    query, schema = build_panel_query(DECLARED_TYPES, '"aurum_gold"."mart_training_set"')
 
-    assert '"revenue"::float8' in query
-    assert '"ret_21d"::float8' in query
-    assert '"roe_decile"::float8' in query
-    assert query.endswith('from "gold"."mart_training_set"')
+    assert 'CAST("revenue" AS double) AS "revenue"' in query
+    assert 'CAST("ret_21d" AS double) AS "ret_21d"' in query
+    assert 'CAST("roe_decile" AS double) AS "roe_decile"' in query
+    assert query.endswith('FROM "aurum_gold"."mart_training_set"')
     assert schema.field("revenue").type == pa.float32()
+    assert schema.field("ret_21d").type == pa.float32()
     assert schema.field("roe_decile").type == pa.float32()
 
 
-def test_panel_query_casts_dates_to_timestamp_but_leaves_text_alone():
-    # psycopg2 returns a `date` column as datetime.date objects, which Arrow will not
-    # convert to a timestamp ("cannot be converted to int"). Casting in SQL means
-    # Postgres sends a timestamp and nothing needs converting here.
-    query, schema = build_panel_query(DECLARED_TYPES, '"gold"."mart_training_set"')
+def test_panel_query_casts_dates_to_timestamp_and_preserves_varchar_and_boolean():
+    query, schema = build_panel_query(DECLARED_TYPES, '"aurum_gold"."mart_training_set"')
 
-    assert '"date"::timestamp' in query
+    assert 'CAST("date" AS timestamp) AS "date"' in query
     assert '"symbol",' in query
-    assert '"symbol"::' not in query
+    assert 'CAST("symbol"' not in query
+    assert '"is_active"' in query
     assert schema.field("symbol").type == pa.string()
     assert schema.field("date").type == pa.timestamp("us")
+    assert schema.field("is_active").type == pa.bool_()
 
 
-def test_chunk_conversion_accepts_the_objects_psycopg2_actually_returns():
-    # Guards both conversions Arrow refuses on raw psycopg2 output. A chunk of a
-    # cast query holds floats and datetimes, never Decimal or datetime.date.
-    from datetime import datetime
+def test_panel_query_supports_all_athena_numeric_and_text_types():
+    declared = {
+        "c_float": "float",
+        "c_real": "real",
+        "c_tiny": "tinyint",
+        "c_small": "smallint",
+        "c_int": "int",
+        "c_big": "bigint",
+        "c_ts": "timestamp(6)",
+        "c_char": "char(2)",
+        "c_str": "string",
+    }
+    query, schema = build_panel_query(declared, '"aurum_gold"."t"')
 
-    _, schema = build_panel_query(DECLARED_TYPES, '"gold"."t"')
-    chunk = pd.DataFrame(
-        {
-            "symbol": pd.Series(["AAPL", None], dtype="object"),
-            "date": pd.Series([datetime(2026, 9, 1), None], dtype="object"),
-            "revenue": pd.Series([1.5, None], dtype="object"),
-            "ret_21d": pd.Series([None, 0.02], dtype="object"),
-            "roe_decile": pd.Series([7.0, None], dtype="object"),
-        }
-    )
-
-    table = pa.Table.from_pandas(chunk, schema=schema, preserve_index=False)
-
-    assert table.schema.equals(schema)
-    assert table.column("date")[0].as_py() == datetime(2026, 9, 1)
+    for col in ("c_float", "c_real", "c_tiny", "c_small", "c_int", "c_big"):
+        assert schema.field(col).type == pa.float32()
+        assert f'CAST("{col}" AS double) AS "{col}"' in query
+    assert schema.field("c_ts").type == pa.timestamp("us")
+    assert 'CAST("c_ts" AS timestamp) AS "c_ts"' in query
+    assert schema.field("c_char").type == pa.string()
+    assert schema.field("c_str").type == pa.string()
 
 
 def test_panel_query_keeps_column_order():
-    _, schema = build_panel_query(DECLARED_TYPES, '"gold"."t"')
+    _, schema = build_panel_query(DECLARED_TYPES, '"aurum_gold"."t"')
 
     assert schema.names == list(DECLARED_TYPES)
 
 
 def test_panel_query_rejects_an_unsupported_type():
     with pytest.raises(ValueError, match="blob"):
-        build_panel_query({"blob": "bytea"}, '"gold"."t"')
+        build_panel_query({"blob": "varbinary"}, '"aurum_gold"."t"')
 
 
 def test_schema_is_identical_for_an_all_null_and_a_populated_chunk():
-    # The ParquetWriter failure this guards: inference types an all-null chunk as
-    # `null` and a populated one as `double`, so the second chunk written is rejected
-    # with "Table schema does not match schema used to create file". Pinning the
-    # schema to the declared types removes the inference entirely.
-    _, schema = build_panel_query(DECLARED_TYPES, '"gold"."t"')
+    _, schema = build_panel_query(DECLARED_TYPES, '"aurum_gold"."t"')
     columns = list(DECLARED_TYPES)
 
     empty = pd.DataFrame({column: pd.Series([None], dtype="object") for column in columns})
     populated = pd.DataFrame(
         {
             "symbol": ["AAPL"],
-            "date": [pd.Timestamp("2026-09-01")],
+            "date": [datetime(2026, 9, 1)],
             "revenue": [1.5],
             "ret_21d": [0.01],
             "roe_decile": [7.0],
+            "is_active": [True],
         }
     )
 
@@ -102,94 +101,36 @@ def test_schema_is_identical_for_an_all_null_and_a_populated_chunk():
 
 
 def test_chunk_conversion_keeps_nulls_and_values():
-    _, schema = build_panel_query(DECLARED_TYPES, '"gold"."t"')
+    _, schema = build_panel_query(DECLARED_TYPES, '"aurum_gold"."t"')
     chunk = pd.DataFrame(
         {
             "symbol": ["AAPL", None],
-            "date": [pd.Timestamp("2026-09-01"), None],
+            "date": [datetime(2026, 9, 1), None],
             "revenue": pd.Series([1.5, None], dtype="object"),
             "ret_21d": pd.Series([None, 0.02], dtype="object"),
             "roe_decile": pd.Series([7.0, None], dtype="object"),
+            "is_active": pd.Series([True, None], dtype="object"),
         }
     )
 
     frame = pa.Table.from_pandas(chunk, schema=schema, preserve_index=False).to_pandas()
 
-    assert frame["revenue"].tolist() == [1.5, None] or frame["revenue"].isna().iloc[1]
     assert frame["revenue"].iloc[0] == 1.5
-    # A rank survives the float32 round trip exactly, and its null stays a null.
+    assert frame["revenue"].isna().iloc[1]
     assert frame["roe_decile"].iloc[0] == 7.0
     assert frame["roe_decile"].isna().iloc[1]
     assert frame["symbol"].iloc[0] == "AAPL"
 
 
-def _sqlite_engine(rows):
-    """A tiny real engine, so _download is exercised rather than mocked."""
-    from sqlalchemy import create_engine
-
-    engine = create_engine("sqlite://")
-    frame = pd.DataFrame({"a": rows})
-    frame.to_sql("t", engine, index=False)
-    return engine
-
-
-def test_download_renames_into_place_only_once_complete(tmp_path):
-    from src.modeling.data.loader import _download
-
-    target = tmp_path / "panel.parquet"
-    _download(
-        _sqlite_engine([1.0, 2.0, 3.0]),
-        "select a from t",
-        pa.schema([("a", pa.float32())]),
-        target,
-    )
-
-    assert pd.read_parquet(target)["a"].tolist() == [1.0, 2.0, 3.0]
-    assert list(tmp_path.glob("*.partial")) == []
-
-
-def test_download_leaves_no_cache_and_no_scratch_when_it_fails(tmp_path):
-    """A dying run must not leave a truncated Parquet where the cache is expected.
-
-    The cache check is only `path.exists()`, so a partial file would be accepted as
-    a complete panel — that happened, and trained on 50,000 of 2.9M rows.
-    """
-    from src.modeling.data.loader import _download
-
-    target = tmp_path / "panel.parquet"
-    engine = _sqlite_engine(["not a number"])
-    schema = pa.schema([("a", pa.float32())])
-
-    # pyarrow.lib.ArrowInvalid, raised while casting the string column to float32.
-    with pytest.raises(pa.ArrowInvalid, match="Failed to parse string"):
-        _download(engine, "select a from t", schema, target)
-
-    assert not target.exists()
-    assert list(tmp_path.glob("*.partial")) == []
-
-
-def test_download_rejects_an_empty_result(tmp_path):
-    from src.modeling.data.loader import _download
-
-    target = tmp_path / "panel.parquet"
-    engine = _sqlite_engine([1.0])
-    schema = pa.schema([("a", pa.float32())])
-
-    with pytest.raises(ValueError, match="returned no rows"):
-        _download(engine, "select a from t where a < 0", schema, target)
-
-    assert not target.exists()
-
-
 def test_validate_identifier_rejects_injection():
     assert _validate_identifier("mart_training_set") == "mart_training_set"
 
-    for bad in ('drop"', "a; select 1", ""):
+    for bad in ('drop"', "a; select 1", "", "1bad"):
         with pytest.raises(ValueError):
             _validate_identifier(bad)
 
 
-def test_load_training_frame_reads_the_cache_without_touching_postgres(tmp_path, monkeypatch):
+def test_load_training_frame_reads_the_cache_without_unloading(tmp_path, monkeypatch):
     """A current cache must short-circuit the pull, including the column subset."""
     from src.modeling.config import CacheConfig, ModelingConfig, SourceConfig
     from src.modeling.data import loader
@@ -199,45 +140,21 @@ def test_load_training_frame_reads_the_cache_without_touching_postgres(tmp_path,
     )
     cached.to_parquet(tmp_path / "mart_training_set_2026-09-02.parquet", index=False)
 
-    class _FakeConnection:
-        def execute(self, *_args, **_kwargs):
-            class _Result:
-                @staticmethod
-                def scalar():
-                    return "2026-09-02"
+    class _FakeClient:
+        def query_rows(self, sql, database=None, max_rows=1000, timeout_s=None):
+            assert database == "aurum_gold"
+            return {"rows": [["2026-09-02"]], "columns": ["max_date"], "truncated": False}
 
-            return _Result()
+        def read_declared_types(self, schema, table):
+            pytest.fail("cache hit must not read declared types")
 
-        def __enter__(self):
-            return self
+        def unload_to_parquet(self, *args, **kwargs):
+            pytest.fail("cache hit must not call UNLOAD")
 
-        def __exit__(self, *_exc):
-            return False
-
-    class _FakeEngine:
-        def connect(self):
-            return _FakeConnection()
-
-        def dispose(self):
-            pass
-
-    monkeypatch.setattr(loader, "_build_engine", lambda _source: _FakeEngine())
-    monkeypatch.setattr(
-        loader,
-        "read_declared_types",
-        lambda *_args: pytest.fail("cache hit must not query Postgres"),
-    )
+    monkeypatch.setattr(loader, "_build_client", lambda _source: _FakeClient())
 
     config = ModelingConfig(
-        source=SourceConfig(
-            db_schema="gold",
-            table="mart_training_set",
-            db_name="aurum",
-            host="HOST",
-            port="PORT",
-            username="AURUM_USERNAME",
-            password="AURUM_PASSWORD",
-        ),
+        source=SourceConfig(db_schema="aurum_gold", table="mart_training_set"),
         target="fwd_ret_5d_excess",
         cache=CacheConfig(dir=tmp_path, enabled=True),
     )

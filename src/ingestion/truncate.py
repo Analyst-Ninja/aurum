@@ -22,9 +22,11 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from botocore.exceptions import BotoCoreError, ClientError
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
+from src.ingestion.datasources.storage.athena import AthenaDataSource
 from src.ingestion.datasources.storage.db import (
     PostgresDataSource,
     is_missing_relation,
@@ -61,9 +63,15 @@ def truncate_landing_table(config_path: str, run_date: str | None = None) -> str
         )
         return None
 
-    if output.get("type") != "postgres":
+    output_type = output.get("type")
+    if output_type == "athena":
+        qualified = AthenaDataSource(output).truncate()
+        logger.info("Truncated %s", qualified)
+        return qualified
+
+    if output_type != "postgres":
         raise ValueError(
-            f"{config_path} writes to {output.get('type')!r}, not postgres — nothing to truncate"
+            f"{config_path} writes to {output_type!r}, not athena or postgres — nothing to truncate"
         )
 
     schema = validate_identifier(output.get("db_schema", "public"))
@@ -105,7 +113,7 @@ def main():
     # the exit code, and a silent failure here means loading into a stale table.
     try:
         truncate_landing_table(args.config, args.run_date)
-    except (SQLAlchemyError, ValueError, OSError) as error:
+    except (SQLAlchemyError, ClientError, BotoCoreError, RuntimeError, ValueError, OSError) as error:
         logging.exception("Truncate failed for %s: %s", args.config, error)
         sys.exit(1)
 

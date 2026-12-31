@@ -1,8 +1,33 @@
 # Everything GH-74 needs to run a task by hand, and GH-75 needs to wire a state machine.
 
 output "rds_endpoint" {
-  description = "RDS hostname. This is the HOST env var the ingestion, dbt and modelling configs read."
-  value       = aws_db_instance.aurum.address
+  description = "Legacy RDS hostname; null when rds_enabled is false."
+  value       = one(aws_db_instance.aurum[*].address)
+}
+
+output "lake_bucket" {
+  description = "S3 data lake bucket holding landing/, warehouse/, athena-results/, and athena-unload/. Injected as AURUM_LAKE_BUCKET."
+  value       = aws_s3_bucket.lake.bucket
+}
+
+output "athena_workgroup_pipeline" {
+  description = "Athena Engine v3 workgroup for ingestion, dbt-athena, modeling UNLOAD, and CLI inference (20 GB cutoff)."
+  value       = aws_athena_workgroup.pipeline.name
+}
+
+output "athena_workgroup_mcp_readonly" {
+  description = "Athena Engine v3 workgroup for the read-only MCP server (1 GB cutoff)."
+  value       = aws_athena_workgroup.mcp_readonly.name
+}
+
+output "glue_databases" {
+  description = "AWS Glue Data Catalog database names for each medallion layer."
+  value = {
+    landing = aws_glue_catalog_database.landing.name
+    bronze  = aws_glue_catalog_database.bronze.name
+    silver  = aws_glue_catalog_database.silver.name
+    gold    = aws_glue_catalog_database.gold.name
+  }
 }
 
 output "ecr_repository_url" {

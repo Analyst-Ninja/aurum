@@ -6,7 +6,7 @@ import time
 
 import pandas as pd
 
-from src.inference.run import decide_day, make_engine
+from src.inference.run import decide_day, make_client
 from src.modeling.config import load_config
 from src.paper import book
 from src.paper.broker import AlpacaBroker
@@ -18,11 +18,8 @@ logger = logging.getLogger(__name__)
 
 async def _decide(config: PaperConfig, asof: str | None):
     modeling = load_config(config.model_config)
-    engine = make_engine(modeling.source)
-    try:
-        return await decide_day(engine, modeling, config.model_version, asof)
-    finally:
-        await engine.dispose()
+    client = make_client(modeling.source)
+    return await decide_day(client, modeling, config.model_version, asof)
 
 
 def _books(ledger: Ledger, asof: str, config: PaperConfig) -> tuple[list[pd.Series], int]:

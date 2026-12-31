@@ -15,8 +15,9 @@
 {{
     config(
         materialized='incremental',
+        table_type='iceberg',
         unique_key='md5_hash',
-        incremental_strategy='delete+insert'
+        incremental_strategy='merge'
     )
 }}
 
@@ -33,9 +34,8 @@ source as (
         replaces that whole window, which keeps the model idempotent when a
         backfill re-lands old run dates.
     #}
-    where "RUN_DATE"::date >= (
-        select coalesce(max(run_date), '1900-01-01'::date)
-             - interval '{{ var("window_lookback_days") }} days'
+    where cast(run_date as date) >= (
+        select date_add('day', -{{ var("window_lookback_days") }}, coalesce(max(run_date), date '1900-01-01'))
         from {{ this }}
     )
     {% endif %}
@@ -56,8 +56,8 @@ deduplicated as (
     select
         *,
         row_number() over (
-            partition by "MD5_HASH", "CONCEPT"
-            order by "EXECUTION_ID" desc, "RUN_DATE" desc
+            partition by md5_hash
+            order by execution_id desc, run_date desc
         ) as _row_num
 
     from source
@@ -68,23 +68,23 @@ renamed as (
 
     select
         -- Natural key
-        "SYMBOL"                        as symbol,
-        "FY"                            as fy,
+        symbol                          as symbol,
+        fy                              as fy,
 
         --
-        "CONCEPT"                       as concept,
-        "LABEL"                         as label,
-        "DEPTH"::bigint                 as depth,
-        "IS_ABSTRACT"::boolean          as is_abstract,
-        "IS_TOTAL"::boolean             as is_total,
-        "SECTION"                       as section,
-        "CONFIDENCE"::numeric           as confidence,
-        "VALUE"::numeric                as value,
+        concept                         as concept,
+        label                           as label,
+        cast(depth as bigint)           as depth,
+        cast(is_abstract as boolean)    as is_abstract,
+        cast(is_total as boolean)       as is_total,
+        section                         as section,
+        cast(confidence as double)      as confidence,
+        cast(value as double)           as value,
 
         -- Ingestion metadata, carried through for lineage and watermarking.
-        "RUN_DATE"::date                as run_date,
-        "EXECUTION_ID"                  as execution_id,
-        "MD5_HASH"                      as md5_hash
+        cast(run_date as date)          as run_date,
+        execution_id                    as execution_id,
+        md5_hash                        as md5_hash
 
     from deduplicated
     where _row_num = 1

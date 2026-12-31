@@ -1,11 +1,10 @@
-# The one instance that holds everything: the ingestion landing tables plus the whole
-# bronze/silver/gold medallion.
-#
-# It is ~82% of the monthly bill, which is why it is a db.t4g.micro and not something
-# comfortable. See docs/infra/aws-deployment-plan.md §5 for the trade-off in full.
+# Legacy RDS PostgreSQL instance. Gated on var.rds_enabled (default false) after the
+# migration to Amazon Athena + Apache Iceberg (docs/warehouse/athena-migration-roadmap.md).
+# Set rds_enabled = true temporarily for staged cutover or rollback.
 
 # The default VPC has ONLY public subnets, so the subnet group is built from them.
 resource "aws_db_subnet_group" "aurum" {
+  count      = var.rds_enabled ? 1 : 0
   name       = "${var.project}-db"
   subnet_ids = data.aws_subnets.default.ids
 
@@ -16,6 +15,7 @@ resource "aws_db_subnet_group" "aurum" {
 # lookback per symbol across 503 symbols, which will spill to disk at the default 4 MB
 # work_mem. These values do not make it fast; they stop it being pathological.
 resource "aws_db_parameter_group" "aurum" {
+  count       = var.rds_enabled ? 1 : 0
   name        = "${var.project}-pg17"
   family      = "postgres17"
   description = "Sort/hash memory tuned for the dbt medallion on a 1 GB instance"
@@ -58,6 +58,7 @@ resource "aws_db_parameter_group" "aurum" {
 }
 
 resource "aws_db_instance" "aurum" {
+  count      = var.rds_enabled ? 1 : 0
   identifier = var.project
   engine     = "postgres"
 
@@ -81,14 +82,14 @@ resource "aws_db_instance" "aurum" {
   max_allocated_storage = var.db_max_allocated_storage
   storage_encrypted     = true
 
-  db_subnet_group_name   = aws_db_subnet_group.aurum.name
+  db_subnet_group_name   = aws_db_subnet_group.aurum[0].name
   vpc_security_group_ids = [aws_security_group.data.id]
 
   # Public IP so the operator can connect from a laptop. Who may actually connect is
   # decided by the `data` security group's 5432 rule, not by this flag.
   publicly_accessible = var.db_publicly_accessible
 
-  parameter_group_name = aws_db_parameter_group.aurum.name
+  parameter_group_name = aws_db_parameter_group.aurum[0].name
 
   multi_az                   = false
   backup_retention_period    = 7

@@ -26,16 +26,16 @@
 #}
 
 {#
-    The index serves live inference, which reads one day of this table:
-    `where date = (select max(date) ...)`. Without it both halves are full scans of
-    ~2.9M wide rows and the MCP role's 30s statement_timeout cancels the query. dbt
-    recreates the table on every build, so the index is declared here, not by hand.
+    Partitioned by year(date) (27 Iceberg partitions across 2000-2026) so
+    single-day inference and MCP queries prune ~96% of scanned data without
+    hitting Athena's 100-partition CTAS limit.
 #}
 
 {{
     config(
         materialized='table',
-        indexes=[{'columns': ['date', 'symbol']}]
+        table_type='iceberg',
+        partitioned_by=['year(date)']
     )
 }}
 
@@ -128,12 +128,18 @@ calendar as (
     #}
     select
         date,
-        extract(isodow from date)::int                                    as day_of_week,
-        extract(month  from date)::int                                    as month_of_year,
-        (date = max(date) over (partition by date_trunc('month',   date)))::int
-                                                                          as is_month_end,
-        (date = max(date) over (partition by date_trunc('quarter', date)))::int
-                                                                          as is_quarter_end
+        cast(day_of_week(date) as integer)                                as day_of_week,
+        cast(month(date) as integer)                                      as month_of_year,
+        case
+            when date = max(date) over (partition by date_trunc('month', date))
+                then 1
+            else 0
+        end                                                               as is_month_end,
+        case
+            when date = max(date) over (partition by date_trunc('quarter', date))
+                then 1
+            else 0
+        end                                                               as is_quarter_end
     from {{ ref('int_market_daily') }}
 
 ),
@@ -365,9 +371,7 @@ xs_bounds as (
     select
         date,
         {% for feature in xs_features %}
-        percentile_cont(array[0.01, 0.99]) within group (
-            order by {{ feature }}::double precision
-        ) as {{ feature }}_bounds{{ "," if not loop.last }}
+        approx_percentile(cast({{ feature }} as double), array[0.01e0, 0.99e0]) as {{ feature }}_bounds{{ "," if not loop.last }}
         {% endfor %}
     from base
     group by date
@@ -385,9 +389,7 @@ sector_median as (
         date,
         sector,
         {% for feature in xs_features %}
-        percentile_cont(0.5) within group (
-            order by {{ feature }}::double precision
-        ) as {{ feature }}_med{{ "," if not loop.last }}
+        approx_percentile(cast({{ feature }} as double), 0.5e0) as {{ feature }}_med{{ "," if not loop.last }}
         {% endfor %}
     from base
     group by date, sector
@@ -401,11 +403,8 @@ final as (
 
         {% for feature in xs_features %}
         {#
-            Winsorized z-score. The case guard is load-bearing: greatest() and
-            least() IGNORE nulls in Postgres rather than propagating them, so
-            a null feature clamped without the guard would come back as the
-            1st-percentile value and enter the cross-section as a real
-            observation at the bottom of the distribution.
+            Winsorized z-score. The case guard ensures a null feature stays
+            null rather than entering the cross-section.
 
             nullif on the standard deviation covers a date where every symbol
             shares one value - a constant cross-section has no z-score, and the
@@ -415,7 +414,7 @@ final as (
             case
                 when b.{{ feature }} is null then null
                 else least(
-                         greatest(b.{{ feature }}::double precision,
+                         greatest(cast(b.{{ feature }} as double),
                                   x.{{ feature }}_bounds[1]),
                          x.{{ feature }}_bounds[2])
             end
@@ -423,7 +422,7 @@ final as (
                 case
                     when b.{{ feature }} is null then null
                     else least(
-                             greatest(b.{{ feature }}::double precision,
+                             greatest(cast(b.{{ feature }} as double),
                                       x.{{ feature }}_bounds[1]),
                              x.{{ feature }}_bounds[2])
                 end
@@ -434,11 +433,11 @@ final as (
                 case
                     when b.{{ feature }} is null then null
                     else least(
-                             greatest(b.{{ feature }}::double precision,
+                             greatest(cast(b.{{ feature }} as double),
                                       x.{{ feature }}_bounds[1]),
                              x.{{ feature }}_bounds[2])
                 end
-            ) over w_date, 0)                                              as {{ feature }}_z,
+            ) over w_date, 0e0)                                            as {{ feature }}_z,
 
         {#
             Decile within the date, 1 = lowest.
@@ -453,10 +452,10 @@ final as (
         case
             when b.{{ feature }} is null then null
             else least(10,
-                     floor(
+                     cast(floor(
                          (rank() over (partition by b.date order by b.{{ feature }}) - 1)
-                         * 10.0 / nullif(count(b.{{ feature }}) over w_date, 0)
-                     )::int + 1)
+                         * 10e0 / nullif(count(b.{{ feature }}) over w_date, 0)
+                     ) as integer) + 1)
         end                                                                as {{ feature }}_decile,
 
         {#
@@ -464,7 +463,7 @@ final as (
             one: this is a difference against a median, and a median is already
             outlier-proof.
         #}
-        b.{{ feature }}::double precision
+        cast(b.{{ feature }} as double)
             - s.{{ feature }}_med                                          as {{ feature }}_vs_sector{{ "," if not loop.last }}
         {% endfor %}
 

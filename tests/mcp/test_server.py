@@ -16,6 +16,19 @@ def test_tools_and_resource_are_registered():
     assert resources == {"aurum://catalog"}
 
 
+def test_default_schema_is_aurum_gold(monkeypatch):
+    seen = []
+    monkeypatch.setattr(server.catalog, "list_tables", lambda schema: seen.append(schema) or [])
+    monkeypatch.setattr(
+        server.catalog, "describe", lambda schema, table: seen.append((schema, table)) or {}
+    )
+
+    asyncio.run(server.mcp.call_tool("list_tables", {}))
+    asyncio.run(server.mcp.call_tool("describe_table", {"table": "mart_features"}))
+
+    assert seen == ["aurum_gold", ("aurum_gold", "mart_features")]
+
+
 def test_a_rejected_query_reaches_the_client_as_a_tool_error_with_the_reason():
     import pytest
     from mcp.server.mcpserver.exceptions import ToolError
@@ -24,6 +37,12 @@ def test_a_rejected_query_reaches_the_client_as_a_tool_error_with_the_reason():
         asyncio.run(
             server.mcp.call_tool(
                 "run_query", {"sql": "WITH g AS (DELETE FROM t) SELECT 1"}
+            )
+        )
+    with pytest.raises(ToolError, match="UNLOAD"):
+        asyncio.run(
+            server.mcp.call_tool(
+                "run_query", {"sql": "EXPLAIN UNLOAD (SELECT 1) TO 's3://b/p/'"}
             )
         )
 

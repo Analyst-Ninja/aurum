@@ -27,7 +27,8 @@
 
 {{
     config(
-        materialized='table'
+        materialized='table',
+        table_type='iceberg'
     )
 }}
 
@@ -36,14 +37,18 @@ with
 latest_bar as (
 
     {#
-        distinct on is the Postgres idiom for argmax: sort each symbol by date
-        descending and keep the first row. One row per symbol by construction,
-        which is what the acceptance criterion asks for - no group-by plus
-        self-join, and no chance of a tie fanning out.
+        Pick each symbol's latest bar via row_number() (Trino equivalent of
+        Postgres distinct on). `final` projects explicit columns, so _rn is
+        never emitted.
     #}
-    select distinct on (symbol) *
-    from {{ ref('mart_features') }}
-    order by symbol, date desc
+    select *
+    from (
+        select
+            *,
+            row_number() over (partition by symbol order by date desc) as _rn
+        from {{ ref('mart_features') }}
+    ) ranked
+    where _rn = 1
 
 ),
 

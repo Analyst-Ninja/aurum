@@ -33,8 +33,8 @@ locals {
   }
 
   # On-demand Fargate throughout, not Spot. The plan proposed Spot for ingest and dbt;
-  # total Fargate spend is under a dollar a month against a ~$122 bill, so Spot saves
-  # cents and adds an interruption failure mode to a state that is waiting synchronously.
+  # total Fargate spend is a few dollars a month, so Spot saves cents and adds an
+  # interruption failure mode to a state that is waiting synchronously.
   sfn_retry = [{
     ErrorEquals     = ["States.TaskFailed"]
     IntervalSeconds = 60
@@ -306,7 +306,7 @@ resource "aws_sfn_state_machine" "semimonthly_edgar" {
       #
       # It has to live in this machine rather than borrowing the daily one: this cron fires
       # on any day of the week and the daily machine is MON-FRI, so fundamentals landed on
-      # a Saturday the 15th would otherwise not reach gold.mart_features until Monday
+      # a Saturday the 15th would otherwise not reach aurum_gold.mart_features until Monday
       # 22:30 — about 64 hours later.
       Dbt = {
         Type           = "Task"
@@ -359,7 +359,7 @@ resource "aws_sfn_state_machine" "monthly_train" {
 #
 # The gap between the EDGAR build and training is deliberate slack: EDGAR takes ~27 minutes
 # and the dbt build after it roughly as long again, so 12:00 leaves several hours of margin
-# before training reads gold.mart_features.
+# before training reads aurum_gold.mart_features.
 
 resource "aws_scheduler_schedule" "daily_market" {
   name       = "${var.project}-daily-market"
@@ -402,7 +402,7 @@ resource "aws_scheduler_schedule" "monthly_train" {
   group_name = "default"
 
   # 12:00, not 02:00. The 1st also carries the EDGAR run at 06:00 and the warehouse build
-  # that follows it, and training reads gold.mart_features — starting at 02:00 would train
+  # that follows it, and training reads aurum_gold.mart_features — starting at 02:00 would train
   # on fundamentals up to two weeks stale while a fresher set landed four hours later.
   schedule_expression          = "cron(0 12 1 * ? *)"
   schedule_expression_timezone = "UTC"
@@ -427,9 +427,9 @@ resource "aws_sns_topic_subscription" "alerts_email" {
   endpoint  = var.alert_email
 }
 
-# The original $20/month ceiling was abandoned on 2026-09-06 when RDS moved to
-# db.m7g.large (docs/infra/aws-deployment-plan.md §5). A budget set below the known
-# steady-state cost alerts every single month and is therefore a budget nobody reads.
+# Budget ceiling defaults to $25/month for the serverless Athena + Iceberg stack (~$13-$16/mo
+# steady state including the t3.micro MCP host). Raise var.monthly_budget_usd (e.g. 150)
+# during staged cutovers when rds_enabled = true.
 resource "aws_budgets_budget" "monthly" {
   name         = "${var.project}-monthly"
   budget_type  = "COST"

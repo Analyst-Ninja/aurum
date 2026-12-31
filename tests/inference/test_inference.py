@@ -323,73 +323,58 @@ def test_a_slow_call_times_out_with_a_clear_error(served, monkeypatch):
         _decide(config, version, asof="2024-05-01")
 
 
-class _Result:
-    def __init__(self, rows, columns=()):
-        self.rows, self.columns = rows, list(columns)
-
-    def all(self):
-        return self.rows
-
-    def fetchall(self):
-        return self.rows
-
-    def keys(self):
-        return self.columns
-
-
-class _Connection:
-    def __init__(self, log):
-        self.log = log
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *exc):
-        return False
-
-    async def execute(self, statement, params=None):
-        self.log.append((str(statement), params))
-        if "information_schema" in str(statement):
-            return _Result([("date", "date"), ("symbol", "text"), ("x", "numeric"), ("y", "numeric")])
-        return _Result(
-            [(datetime(2026, 9, 4), "AAA", 1.5, None), (datetime(2026, 9, 4), "BBB", None, None)],
-            ["date", "symbol", "x", "y"],
-        )
-
-
-class _Engine:
+class _FakeAthenaClient:
     def __init__(self):
         self.log = []
 
-    def connect(self):
-        return _Connection(self.log)
+    def read_declared_types(self, schema, table):
+        self.log.append(("declared_types", schema, table))
+        return {"date": "date", "symbol": "varchar", "x": "double", "y": "decimal(18, 4)"}
+
+    def query_rows(self, sql, database=None, max_rows=1000, timeout_s=None):
+        self.log.append(("query_rows", sql, database, max_rows))
+        return {
+            "columns": ["date", "symbol", "x", "y"],
+            "rows": [
+                [datetime(2026, 9, 4), "AAA", 1.5, None],
+                [datetime(2026, 9, 4), "BBB", None, None],
+            ],
+            "row_count": 2,
+            "truncated": False,
+        }
 
 
 def test_load_day_returns_the_dtypes_the_model_trained_on(config):
-    engine = _Engine()
+    client = _FakeAthenaClient()
 
-    frame = asyncio.run(run.load_day(engine, config, asof="2026-09-04"))
+    frame = asyncio.run(run.load_day(client, config, asof="2026-09-04"))
 
     # `y` is null for the whole day: inferred it would be `object`, which LightGBM rejects.
     assert str(frame["x"].dtype) == "float32" and str(frame["y"].dtype) == "float32"
     assert str(frame["date"].dtype).startswith("datetime64")
-    sql, params = engine.log[-1]
-    assert "mart_features" in sql and params == {"asof": date(2026, 9, 4)}
+    kind, sql, db_name, max_rows = client.log[-1]
+    assert kind == "query_rows"
+    assert "mart_features" in sql
+    assert "DATE '2026-09-04'" in sql
+    assert db_name == "aurum_gold"
+    assert max_rows == run.MAX_ROWS
 
 
 def test_load_day_rejects_a_malformed_date_before_touching_the_database(config):
+    client = _FakeAthenaClient()
     with pytest.raises(ValueError, match="Invalid isoformat"):
-        asyncio.run(run.load_day(_Engine(), config, asof="yesterday"))
+        asyncio.run(run.load_day(client, config, asof="yesterday"))
+    assert client.log == []
 
 
 def test_the_mcp_tools_return_the_same_rows(served, monkeypatch):
     from src.mcp import db, server
 
     version, config = served
-    monkeypatch.setattr(db, "get_async_engine", lambda: None)
+    monkeypatch.setattr(db, "get_client", lambda: None)
     monkeypatch.setattr("src.modeling.config.load_config", lambda path: config)
 
-    async def decided(engine, cfg, v, asof):
+    async def decided(client, cfg, v, asof):
         return _decided(version, config)
 
     monkeypatch.setattr(run, "decide_day", decided)
@@ -406,10 +391,10 @@ def test_a_stale_date_reaches_the_mcp_client_as_a_tool_error(served, monkeypatch
     from src.mcp import db, server
 
     version, config = served
-    monkeypatch.setattr(db, "get_async_engine", lambda: None)
+    monkeypatch.setattr(db, "get_client", lambda: None)
     monkeypatch.setattr("src.modeling.config.load_config", lambda path: config)
 
-    async def stale(engine, cfg, v, asof):
+    async def stale(client, cfg, v, asof):
         raise RuntimeError("Latest features are dated 2026-08-01, 40 days old")
 
     monkeypatch.setattr(run, "decide_day", stale)

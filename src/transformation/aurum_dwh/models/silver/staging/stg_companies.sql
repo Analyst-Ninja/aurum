@@ -12,7 +12,8 @@
 
 {{
     config(
-        materialized='table'
+        materialized='table',
+        table_type='iceberg'
     )
 }}
 
@@ -32,23 +33,23 @@ cleaned as (
             untrimmed symbols, 503 rows, 503 distinct) but it is a scrape, and
             a stray space here becomes a silently empty join downstream.
         #}
-        upper(btrim(symbol))                as symbol,
+        upper(trim(symbol))                 as symbol,
 
-        btrim(company_name)                 as company_name,
-        btrim(sector)                       as sector,
-        btrim(industry)                     as industry,
-        btrim(headquarter_locations)        as headquarter_location,
+        trim(company_name)                  as company_name,
+        trim(sector)                        as sector,
+        trim(industry)                      as industry,
+        trim(headquarter_locations)         as headquarter_location,
 
         -- Date the company entered the index. Useful as a survivorship guard.
-        date_added::date                    as date_added,
+        cast(date_added as date)            as date_added,
 
         {#
             CIK is the EDGAR key. Kept as a number for joins, and also rendered
             as the zero-padded 10-character string EDGAR own URLs and JSON
             payloads use, so downstream code does not re-derive the padding.
         #}
-        cik::bigint                         as cik,
-        lpad(cik::text, 10, '0')            as cik_padded,
+        cast(cik as bigint)                 as cik,
+        lpad(cast(cik as varchar), 10, '0') as cik_padded,
 
         {#
             `founded` is free text. 39 of 503 rows carry annotations like
@@ -56,8 +57,8 @@ cleaned as (
             year of the predecessor it descends from in parentheses. Take the
             leading year and keep the raw string beside it.
         #}
-        substring(btrim(founded) from '^([0-9]{4})')::int as founded_year,
-        btrim(founded)                                    as founded_raw
+        try_cast(nullif(regexp_extract(trim(founded), '^([0-9]{4})', 1), '') as integer) as founded_year,
+        trim(founded)                                                                     as founded_raw
 
     from source
 

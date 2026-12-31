@@ -25,7 +25,8 @@
 
 {{
     config(
-        materialized='table'
+        materialized='table',
+        table_type='iceberg'
     )
 }}
 
@@ -207,8 +208,8 @@ derived as (
             and lease liabilities are deliberately excluded: D/E and
             net-debt/EBITDA are leverage measures, not total-liability ones.
         #}
-        coalesce(long_term_debt, 0)
-            + coalesce(long_term_debt_current, 0)                as total_debt,
+        coalesce(long_term_debt, 0e0)
+            + coalesce(long_term_debt_current, 0e0)              as total_debt,
 
         {#
             EBITDA proxied as operating income + D&A. The textbook definition
@@ -254,7 +255,7 @@ with_ttm as (
             when period_type = 'annual'
                 then {{ column }}
             when count({{ column }}) over w_ttm = 4
-             and (fiscal_period_end - min(fiscal_period_end) over w_ttm) between 240 and 320
+             and date_diff('day', min(fiscal_period_end) over w_ttm, fiscal_period_end) between 240 and 320
                 then sum({{ column }}) over w_ttm
         end as {{ column }}_ttm{{ "," if not loop.last }}
         {% endfor %}
@@ -286,10 +287,10 @@ final as (
         #}
         case
             when period_type = 'quarterly'
-                then fiscal_period_end + interval '{{ var("fundamental_lag_days_quarterly") }} days'
+                then date_add('day', {{ var("fundamental_lag_days_quarterly") }}, fiscal_period_end)
             when period_type = 'annual'
-                then fiscal_period_end + interval '{{ var("fundamental_lag_days_annual") }} days'
-        end::date as available_from
+                then date_add('day', {{ var("fundamental_lag_days_annual") }}, fiscal_period_end)
+        end as available_from
 
     from with_ttm
 

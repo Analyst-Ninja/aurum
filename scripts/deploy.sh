@@ -73,10 +73,14 @@ export_tags() {
 
 # An empty TF_VAR_x counts as set to Terraform and overrides the default, so fail in CI
 # rather than let a missing secret wipe a resource (see the SNS incident in terraform.yml).
+# DB passwords are only required while the legacy RDS toggle is enabled.
 check_secrets() {
   [ "${CI:-}" = "true" ] || return 0
-  local missing=0 v
-  for v in TF_VAR_db_password TF_VAR_sec_user_agent TF_VAR_alert_email TF_VAR_mcp_password; do
+  local missing=0 v required=(TF_VAR_sec_user_agent TF_VAR_alert_email)
+  if [ "${TF_VAR_rds_enabled:-false}" = "true" ]; then
+    required+=(TF_VAR_db_password TF_VAR_mcp_password)
+  fi
+  for v in "${required[@]}"; do
     if [ -z "${!v:-}" ]; then
       echo "::error::$v is unset or empty"
       missing=1
@@ -146,10 +150,17 @@ cmd_destroy() {
   export TF_VAR_allow_destroy=true
   [ -z "${FINAL_SNAPSHOT:-}" ] || export TF_VAR_final_snapshot_identifier=$FINAL_SNAPSHOT
   # Flip deletion protection / force-delete in state first; destroy alone would hit the old values.
-  terraform apply -auto-approve -input=false \
-    -target=aws_db_instance.aurum \
-    -target=aws_ecr_repository.aurum \
+  local targets=(
+    -target=aws_s3_bucket.lake
+    -target=aws_athena_workgroup.pipeline
+    -target=aws_athena_workgroup.mcp_readonly
+    -target=aws_ecr_repository.aurum
     -target=aws_s3_bucket.artifacts
+  )
+  if terraform state list 2>/dev/null | grep -Fqx 'aws_db_instance.aurum[0]'; then
+    targets+=(-target='aws_db_instance.aurum[0]')
+  fi
+  terraform apply -auto-approve -input=false "${targets[@]}"
   terraform destroy -auto-approve -input=false
 }
 

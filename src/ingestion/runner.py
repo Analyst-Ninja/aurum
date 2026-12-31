@@ -7,7 +7,7 @@ from src.utils.config_reader import read_config
 from src.ingestion.feed import stock_market, financial_stmts_feed
 from src.ingestion.datasources.api.yahoo import ohlcv
 from src.ingestion.datasources.api.edgar import financial_stmts
-from src.ingestion.datasources.storage import db
+from src.ingestion.datasources.storage import athena, db
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO)

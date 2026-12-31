@@ -36,8 +36,8 @@ models:
               arguments:
                 # Guards against a parsing error producing epoch or far-future
                 # dates. History floor in the feed config is 2000-01-01.
-                min_value: "'1990-01-01'::date"
-                max_value: "current_date + 1"
+                min_value: "date '1990-01-01'"
+                max_value: "date_add('day', 1, current_date)"
 
       - name: close
         description: Unadjusted closing price. Null on some landed rows.
@@ -100,8 +100,8 @@ models:
               arguments:
                 # Guards against a parsing error producing epoch or far-future
                 # dates.
-                min_value: "'1990-01-01'::timestamp"
-                max_value: "current_date + 1"
+                min_value: "timestamp '1990-01-01 00:00:00'"
+                max_value: "cast(date_add('day', 1, current_date) as timestamp)"
 
       - name: close
         description: Unadjusted closing price. Null on some landed rows.

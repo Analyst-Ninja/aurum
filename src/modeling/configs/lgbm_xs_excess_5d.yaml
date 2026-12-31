@@ -1,14 +1,15 @@
 # Cross-sectional 5-day excess-return model.
-# Credentials are env var NAMES, resolved from the repo-root .env at connect time.
+# Athena settings are env var NAMES, resolved from the repo-root .env at query time.
 
 source:
-  db_schema: gold
+  db_schema: aurum_gold
   table: mart_training_set
-  db_name: aurum
-  host: HOST
-  port: PORT
-  username: AURUM_USERNAME
-  password: AURUM_PASSWORD
+  predict_table: mart_features
+  region_env: AWS_REGION
+  workgroup_env: AURUM_ATHENA_WORKGROUP
+  staging_dir_env: AURUM_ATHENA_STAGING_DIR
+  lake_bucket_env: AURUM_LAKE_BUCKET
+  catalog_env: AURUM_GLUE_CATALOG
 
 # Market-neutral: fwd_ret_5d minus the cross-sectional mean that date. Training on
 # the raw fwd_ret_5d makes SHAP collapse onto market-regime columns that carry no

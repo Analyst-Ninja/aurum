@@ -17,7 +17,9 @@
 
 {{
     config(
-        materialized='table'
+        materialized='table',
+        table_type='iceberg',
+        partitioned_by=['year(date)']
     )
 }}
 
@@ -88,10 +90,10 @@ final as (
         case
             when t.fwd_ret_5d is null then null
             else least(10,
-                     floor(
+                     cast(floor(
                          (rank() over (partition by t.date order by t.fwd_ret_5d) - 1)
-                         * 10.0 / nullif(count(t.fwd_ret_5d) over w_date, 0)
-                     )::int + 1)
+                         * 10e0 / nullif(count(t.fwd_ret_5d) over w_date, 0)
+                     ) as integer) + 1)
         end                                                               as fwd_ret_5d_xs_decile,
 
         {#

@@ -31,19 +31,51 @@ clean-targets:         # directories to be removed by `dbt clean`
 # the cross-sectional window functions are expensive to recompute per query.
 models:
   aurum_dwh:
+    +table_type: iceberg
+    +format: parquet
+    +write_compression: snappy
+    +s3_data_naming: schema_table_unique
     bronze:
-      +schema: bronze
+      +schema: aurum_bronze
       +materialized: incremental
+      +incremental_strategy: merge
     silver:
-      +schema: silver
+      +schema: aurum_silver
       +materialized: incremental
+      +incremental_strategy: merge
     gold:
-      +schema: gold
+      +schema: aurum_gold
       +materialized: table
 
 seeds:
   aurum_dwh:
-    +schema: bronze
+    +schema: aurum_bronze
+    +s3_data_naming: schema_table_unique
+    +seed_by_insert: false
+    company_meta:
+      +column_types:
+        symbol: varchar
+        company_name: varchar
+        sector: varchar
+        industry: varchar
+        headquarter_locations: varchar
+        date_added: varchar
+        cik: bigint
+        founded: varchar
+    concept_map:
+      +column_types:
+        concept: varchar
+        canonical_name: varchar
+        statement: varchar
+        sign: integer
+        priority: integer
+    selected_features:
+      +column_types:
+        feature_name: varchar
+        rank: integer
+        mean_abs_shap: double
+        selected: boolean
+        model_version: varchar
 
 vars:
   # Point-in-time guard. EDGAR ingestion carries no filed_date, so fundamentals
